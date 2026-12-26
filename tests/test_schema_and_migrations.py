@@ -412,4 +412,4 @@ def test_alembic_version_table_at_head(
 ) -> None:
     with test_engine.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == "0001_initial_schema"
+    assert version == "0002_source_refs_object_default"
