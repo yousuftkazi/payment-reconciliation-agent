@@ -216,7 +216,7 @@ class ReconciliationCase(Base):
     reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     discrepancy_minor_units: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     discrepancy_currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
-    source_refs: Mapped[list[dict[str, Any]]] = mapped_column(
+    source_refs: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )
     rule_findings: Mapped[list[dict[str, Any]]] = mapped_column(
