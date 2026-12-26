@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+import app.rules as rules_pkg
 from app.rules.engine import evaluate_reconciliation
 from app.rules.schemas import (
     DecisionStatus,
@@ -364,3 +365,50 @@ def test_decision_schema_rejects_float_or_unpaired_discrepancy() -> None:
             explanation="invalid",
             evaluated_at=FIXED_TIME,
         )
+
+
+def test_unlinked_vendor_and_invalid_vendor_po_rejected() -> None:
+    vendor = _make_vendor()
+    po = _make_po(vendor, po_number="PO-2026-0001", amount_minor=25_000)
+    # Invoice has vendor_id=None even though a same-tenant VendorInput was passed
+    inv = _make_invoice(vendor_id=None, po_number_ref="PO-2026-0001", amount_minor=25_000)
+
+    decision = evaluate_reconciliation(
+        ReconciliationContext(invoice=inv, vendor=vendor, purchase_order=po),
+        evaluated_at=FIXED_TIME,
+    )
+    assert decision.status == DecisionStatus.PENDING_APPROVAL
+    assert decision.rule_id == RuleId.RULE_VENDOR_NOT_FOUND
+    assert [f.rule_id for f in decision.findings] == [
+        RuleId.RULE_VENDOR_NOT_FOUND,
+        RuleId.RULE_PO_NOT_FOUND,
+    ]
+    assert "purchase_order_id" not in decision.source_refs
+
+
+def test_po_already_consumed_rule_fires() -> None:
+    vendor = _make_vendor()
+    po = _make_po(vendor, po_number="PO-2026-0001", amount_minor=25_000)
+    inv = _make_invoice(vendor_id=vendor.id, po_number_ref="PO-2026-0001", amount_minor=25_000)
+    consuming_id = uuid.uuid4()
+
+    decision = evaluate_reconciliation(
+        ReconciliationContext(
+            invoice=inv,
+            vendor=vendor,
+            purchase_order=po,
+            po_consumed_by_invoice_id=consuming_id,
+        ),
+        evaluated_at=FIXED_TIME,
+    )
+    assert decision.status == DecisionStatus.PENDING_APPROVAL
+    assert decision.rule_id == RuleId.RULE_PO_ALREADY_CONSUMED
+    assert decision.reason_code == ReasonCode.PO_ALREADY_CONSUMED
+    assert decision.source_refs["consumed_by_invoice_id"] == str(consuming_id)
+    assert decision.findings[0].status == DecisionStatus.PENDING_APPROVAL
+
+
+def test_rules_package_exports_remain_db_free() -> None:
+    assert "reconcile_invoice" not in rules_pkg.__all__
+    assert "evaluate_reconciliation" in rules_pkg.__all__
+    assert "ENGINE_VERSION" in rules_pkg.__all__

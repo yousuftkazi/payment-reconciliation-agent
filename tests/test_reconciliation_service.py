@@ -1,11 +1,14 @@
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.db.enums import ReconciliationStatus
 from app.db.models import AuditEvent, Invoice, PurchaseOrder, ReconciliationCase, Vendor
+from app.rules.engine import ENGINE_VERSION
 from app.rules.schemas import DecisionStatus, ReasonCode, RuleId
 from app.rules.service import (
     AUDIT_ACTOR_ID_ENGINE,
@@ -82,6 +85,16 @@ def test_reconcile_all_12_seeded_invoices_match_scenarios(db_session: Session) -
         assert event.payload["reason_code"] == scenario["expected_reason_code"]
         assert event.payload["status"] == scenario["expected_status"]
         assert event.payload["previous_status"] is None
+        assert event.payload["engine_version"] == ENGINE_VERSION
+        if scenario["expected_status"] == ReconciliationStatus.MATCHED.value:
+            assert event.payload["lifecycle_transitions"] == ["RECEIVED", "ANALYZED", "MATCHED"]
+        else:
+            assert event.payload["lifecycle_transitions"] == [
+                "RECEIVED",
+                "ANALYZED",
+                "EXCEPTION",
+                "PENDING_APPROVAL",
+            ]
 
     # Verify specific scenario assertions
     exact_005 = invoice_by_scenario_id["SCN-EXACT-005"]
@@ -135,11 +148,15 @@ def test_reconcile_all_12_seeded_invoices_match_scenarios(db_session: Session) -
 
 
 @pytest.mark.parametrize(
-    "final_status",
-    [ReconciliationStatus.APPROVED, ReconciliationStatus.REJECTED],
+    "locked_status",
+    [
+        ReconciliationStatus.PENDING_APPROVAL,
+        ReconciliationStatus.APPROVED,
+        ReconciliationStatus.REJECTED,
+    ],
 )
-def test_finalized_case_is_immutable(
-    db_session: Session, final_status: ReconciliationStatus
+def test_locked_case_is_immutable(
+    db_session: Session, locked_status: ReconciliationStatus
 ) -> None:
     fixtures = load_fixtures()
     tenant_id = str(fixtures["tenant_id"])
@@ -147,7 +164,10 @@ def test_finalized_case_is_immutable(
     db_session.commit()
 
     invoice = db_session.scalar(
-        select(Invoice).where(Invoice.tenant_id == tenant_id).limit(1)
+        select(Invoice)
+        .where(Invoice.tenant_id == tenant_id)
+        .order_by(Invoice.created_at.asc(), Invoice.id.asc())
+        .limit(1)
     )
     assert invoice is not None
 
@@ -162,7 +182,7 @@ def test_finalized_case_is_immutable(
         select(ReconciliationCase).where(ReconciliationCase.invoice_id == invoice.id)
     )
     assert case is not None
-    case.status = final_status
+    case.status = locked_status
     db_session.commit()
 
     events_before = db_session.scalars(
@@ -180,11 +200,271 @@ def test_finalized_case_is_immutable(
         )
 
     db_session.refresh(case)
-    assert case.status == final_status
+    assert case.status == locked_status
     events_after = db_session.scalars(
         select(AuditEvent).where(AuditEvent.entity_id == case.id)
     ).all()
     assert len(events_after) == 1
+
+
+def test_pending_approval_cannot_downgrade_after_vendor_or_po_mutation(
+    db_session: Session,
+) -> None:
+    vendor = Vendor(
+        id=uuid.uuid4(),
+        tenant_id="tenant_b1",
+        vendor_code="VEND-B1-001",
+        name="Synthetic B1 Telemetry GmbH",
+        approved_iban="DE00911100000000000001",
+        default_currency="EUR",
+    )
+    db_session.add(vendor)
+    db_session.flush()
+
+    po = PurchaseOrder(
+        id=uuid.uuid4(),
+        tenant_id="tenant_b1",
+        vendor_id=vendor.id,
+        po_number="PO-B1-001",
+        amount_minor=10_000,
+        currency="EUR",
+    )
+    inv = Invoice(
+        id=uuid.uuid4(),
+        tenant_id="tenant_b1",
+        vendor_id=vendor.id,
+        invoice_number="INV-B1-001",
+        po_number_ref="PO-B1-001",
+        amount_minor=12_000,
+        currency="EUR",
+        extracted_iban="DE00999988887777666655",
+        document_hash=compute_document_hash("B1 invoice payload"),
+        raw_text="B1 invoice payload",
+        source_filename="inv_b1.pdf",
+    )
+    db_session.add_all([po, inv])
+    db_session.commit()
+
+    first = reconcile_invoice(
+        db_session,
+        "tenant_b1",
+        inv.id,
+        approval_threshold_minor=50_000,
+        approval_threshold_currency="EUR",
+    )
+    assert first.status == DecisionStatus.PENDING_APPROVAL
+    assert first.rule_id == RuleId.RULE_IBAN_MISMATCH
+
+    # Mutate vendor IBAN and PO amount so invoice would now match
+    vendor.approved_iban = inv.extracted_iban or ""
+    po.amount_minor = inv.amount_minor
+    db_session.commit()
+
+    with pytest.raises(ImmutableCaseDecisionError):
+        reconcile_invoice(
+            db_session,
+            "tenant_b1",
+            inv.id,
+            approval_threshold_minor=50_000,
+            approval_threshold_currency="EUR",
+        )
+
+    case = db_session.scalar(
+        select(ReconciliationCase).where(ReconciliationCase.invoice_id == inv.id)
+    )
+    assert case is not None
+    assert case.status == ReconciliationStatus.PENDING_APPROVAL
+
+
+def test_po_double_consumption_with_distinct_invoice_numbers(
+    db_session: Session,
+) -> None:
+    vendor = Vendor(
+        id=uuid.uuid4(),
+        tenant_id="tenant_po_dup",
+        vendor_code="VEND-PO-001",
+        name="Synthetic Freight GmbH",
+        approved_iban="DE00933300000000000001",
+        default_currency="EUR",
+    )
+    db_session.add(vendor)
+    db_session.flush()
+
+    po = PurchaseOrder(
+        id=uuid.uuid4(),
+        tenant_id="tenant_po_dup",
+        vendor_id=vendor.id,
+        po_number="PO-SINGLE-001",
+        amount_minor=20_000,
+        currency="EUR",
+    )
+    inv_1 = Invoice(
+        id=uuid.uuid4(),
+        tenant_id="tenant_po_dup",
+        vendor_id=vendor.id,
+        invoice_number="INV-PO-1001",
+        po_number_ref="PO-SINGLE-001",
+        amount_minor=20_000,
+        currency="EUR",
+        extracted_iban=vendor.approved_iban,
+        document_hash=compute_document_hash("First invoice for PO-SINGLE-001"),
+        raw_text="First invoice for PO-SINGLE-001",
+        source_filename="inv_po_1.pdf",
+    )
+    inv_2 = Invoice(
+        id=uuid.uuid4(),
+        tenant_id="tenant_po_dup",
+        vendor_id=vendor.id,
+        invoice_number="INV-PO-1001A",
+        po_number_ref="PO-SINGLE-001",
+        amount_minor=20_000,
+        currency="EUR",
+        extracted_iban=vendor.approved_iban,
+        document_hash=compute_document_hash("Second invoice for PO-SINGLE-001"),
+        raw_text="Second invoice for PO-SINGLE-001",
+        source_filename="inv_po_2.pdf",
+    )
+    db_session.add_all([po, inv_1, inv_2])
+    db_session.commit()
+
+    d1 = reconcile_invoice(
+        db_session,
+        "tenant_po_dup",
+        inv_1.id,
+        approval_threshold_minor=50_000,
+        approval_threshold_currency="EUR",
+    )
+    assert d1.status == DecisionStatus.MATCHED
+
+    d2 = reconcile_invoice(
+        db_session,
+        "tenant_po_dup",
+        inv_2.id,
+        approval_threshold_minor=50_000,
+        approval_threshold_currency="EUR",
+    )
+    assert d2.status == DecisionStatus.PENDING_APPROVAL
+    assert d2.rule_id == RuleId.RULE_PO_ALREADY_CONSUMED
+    assert d2.reason_code == ReasonCode.PO_ALREADY_CONSUMED
+    assert d2.source_refs["consumed_by_invoice_id"] == str(inv_1.id)
+
+
+def test_out_of_order_duplicate_and_normalized_invoice_number(
+    db_session: Session,
+) -> None:
+    vendor = Vendor(
+        id=uuid.uuid4(),
+        tenant_id="tenant_dup_order",
+        vendor_code="VEND-DO-001",
+        name="Synthetic SaaS GmbH",
+        approved_iban="DE00944400000000000001",
+        default_currency="EUR",
+    )
+    db_session.add(vendor)
+    db_session.flush()
+
+    po = PurchaseOrder(
+        id=uuid.uuid4(),
+        tenant_id="tenant_dup_order",
+        vendor_id=vendor.id,
+        po_number="PO-DO-001",
+        amount_minor=15_000,
+        currency="EUR",
+    )
+    original_a = Invoice(
+        id=uuid.uuid4(),
+        tenant_id="tenant_dup_order",
+        vendor_id=vendor.id,
+        invoice_number="INV-ORDER-001",
+        po_number_ref="PO-DO-001",
+        amount_minor=15_000,
+        currency="EUR",
+        extracted_iban=vendor.approved_iban,
+        document_hash=compute_document_hash("Original A invoice"),
+        raw_text="Original A invoice",
+        source_filename="inv_a.pdf",
+        created_at=datetime(2026, 11, 1, 9, 0, tzinfo=UTC),
+    )
+    duplicate_b = Invoice(
+        id=uuid.uuid4(),
+        tenant_id="tenant_dup_order",
+        vendor_id=vendor.id,
+        invoice_number="  inv-order-001  ",
+        po_number_ref="PO-DO-001",
+        amount_minor=15_000,
+        currency="EUR",
+        extracted_iban=vendor.approved_iban,
+        document_hash=compute_document_hash("Duplicate B invoice"),
+        raw_text="Duplicate B invoice",
+        source_filename="inv_b.pdf",
+        created_at=datetime(2026, 11, 2, 9, 0, tzinfo=UTC),
+    )
+    db_session.add_all([po, original_a, duplicate_b])
+    db_session.commit()
+
+    # Evaluate newer duplicate B first -> DUPLICATE_INVOICE pointing to A
+    decision_b = reconcile_invoice(
+        db_session,
+        "tenant_dup_order",
+        duplicate_b.id,
+        approval_threshold_minor=50_000,
+        approval_threshold_currency="EUR",
+    )
+    assert decision_b.status == DecisionStatus.PENDING_APPROVAL
+    assert decision_b.rule_id == RuleId.RULE_DUPLICATE_INVOICE
+    assert decision_b.source_refs["duplicate_invoice_id"] == str(original_a.id)
+
+    # Evaluate older original A second -> still MATCHED (never poisoned by B)
+    decision_a = reconcile_invoice(
+        db_session,
+        "tenant_dup_order",
+        original_a.id,
+        approval_threshold_minor=50_000,
+        approval_threshold_currency="EUR",
+    )
+    assert decision_a.status == DecisionStatus.MATCHED
+    assert decision_a.rule_id == RuleId.RULE_EXACT_MATCH
+
+
+def test_reconcile_commits_durably_after_prior_select_autobegin(
+    db_session: Session, test_engine: Engine
+) -> None:
+    fixtures = load_fixtures()
+    tenant_id = str(fixtures["tenant_id"])
+    seed_database(db_session)
+    db_session.commit()
+
+    # Prior SELECT opens SQLAlchemy 2.x autobegin transaction on db_session
+    invoice = db_session.scalar(
+        select(Invoice)
+        .where(Invoice.tenant_id == tenant_id)
+        .order_by(Invoice.created_at.asc(), Invoice.id.asc())
+        .limit(1)
+    )
+    assert invoice is not None
+    assert db_session.in_transaction()
+
+    decision = reconcile_invoice(
+        db_session,
+        tenant_id,
+        invoice.id,
+        approval_threshold_minor=50_000,
+        approval_threshold_currency="EUR",
+    )
+
+    # Read from a brand-new Session to verify commit durability
+    with Session(bind=test_engine) as fresh_session:
+        persisted_case = fresh_session.scalar(
+            select(ReconciliationCase).where(ReconciliationCase.invoice_id == invoice.id)
+        )
+        assert persisted_case is not None
+        assert persisted_case.status.value == decision.status.value
+
+        persisted_events = fresh_session.scalars(
+            select(AuditEvent).where(AuditEvent.entity_id == persisted_case.id)
+        ).all()
+        assert len(persisted_events) == 1
+        assert persisted_events[0].payload["engine_version"] == ENGINE_VERSION
 
 
 def test_cross_tenant_isolation_for_po_duplicate_and_invoice_lookup(

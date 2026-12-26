@@ -1,5 +1,5 @@
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Final
 
 from app.core.currency import format_minor_units, validate_currency_code
 from app.rules.schemas import (
@@ -10,6 +10,8 @@ from app.rules.schemas import (
     RuleFinding,
     RuleId,
 )
+
+ENGINE_VERSION: Final[str] = "rules-v1"
 
 
 def _normalize_iban(iban: str | None) -> str:
@@ -48,7 +50,8 @@ def evaluate_reconciliation(
       1. Financial field validation (positive integer minor units, valid ISO 4217 currency)
       2. Duplicate invoice detection
       3. Vendor existence and IBAN match verification
-      4. Purchase order match (same tenant, vendor, and PO number)
+      4. Purchase order match (same tenant, verified vendor, and PO number)
+         plus PO double-consumption check
       5. Currency match between invoice and purchase order
       6. Exact integer amount comparison (invoice - PO)
       7. Approval threshold check (no implicit FX conversion)
@@ -60,21 +63,32 @@ def evaluate_reconciliation(
     po = context.purchase_order
 
     vendor_valid = (
-        vendor is not None
+        invoice.vendor_id is not None
+        and vendor is not None
         and vendor.tenant_id == invoice.tenant_id
-        and (invoice.vendor_id is None or vendor.id == invoice.vendor_id)
+        and vendor.id == invoice.vendor_id
     )
     po_ref = invoice.po_number_ref.strip() if invoice.po_number_ref else ""
     po_valid_match = (
-        bool(po_ref)
+        vendor_valid
+        and vendor is not None
+        and bool(po_ref)
         and po is not None
         and po.tenant_id == invoice.tenant_id
-        and (not vendor_valid or (vendor is not None and po.vendor_id == vendor.id))
+        and po.vendor_id == vendor.id
         and po.po_number == po_ref
     )
     duplicate_id = (
         context.duplicate_invoice_id
         if context.duplicate_invoice_id is not None and context.duplicate_invoice_id != invoice.id
+        else None
+    )
+    po_consumed_by_id = (
+        context.po_consumed_by_invoice_id
+        if (
+            context.po_consumed_by_invoice_id is not None
+            and context.po_consumed_by_invoice_id != invoice.id
+        )
         else None
     )
 
@@ -87,6 +101,8 @@ def evaluate_reconciliation(
         source_refs["purchase_order_id"] = str(po.id)
     if duplicate_id is not None:
         source_refs["duplicate_invoice_id"] = str(duplicate_id)
+    if po_valid_match and po_consumed_by_id is not None:
+        source_refs["consumed_by_invoice_id"] = str(po_consumed_by_id)
 
     findings: list[RuleFinding] = []
 
@@ -183,14 +199,12 @@ def evaluate_reconciliation(
                 )
             )
 
-    # 4. Purchase order lookup
+    # 4. Purchase order lookup & double-consumption guard
     if not po_valid_match or po is None:
         if not po_ref:
             po_msg = "Invoice does not include a purchase order reference."
         else:
-            po_msg = (
-                f"Purchase order {po_ref!r} was not found for this tenant and vendor."
-            )
+            po_msg = f"Purchase order {po_ref!r} was not found for this tenant and vendor."
         findings.append(
             RuleFinding(
                 rule_id=RuleId.RULE_PO_NOT_FOUND,
@@ -198,11 +212,23 @@ def evaluate_reconciliation(
                 explanation=po_msg,
             )
         )
+    elif po_consumed_by_id is not None:
+        findings.append(
+            RuleFinding(
+                rule_id=RuleId.RULE_PO_ALREADY_CONSUMED,
+                reason_code=ReasonCode.PO_ALREADY_CONSUMED,
+                explanation=(
+                    f"Purchase order {po.po_number!r} is already consumed by "
+                    f"invoice {po_consumed_by_id}."
+                ),
+            )
+        )
 
     # 5. Currency match & 6. Amount comparison
     currency_mismatch = False
     if financial_fields_valid and po_valid_match and po is not None:
-        assert inv_currency is not None and po_currency is not None
+        if inv_currency is None or po_currency is None:
+            raise RuntimeError("Validated currencies must not be None.")
         if inv_currency != po_currency:
             currency_mismatch = True
             findings.append(
@@ -238,7 +264,8 @@ def evaluate_reconciliation(
 
     # 7. Configurable threshold check (no implicit FX conversion)
     if financial_fields_valid and not currency_mismatch:
-        assert inv_currency is not None and threshold_currency is not None
+        if inv_currency is None or threshold_currency is None:
+            raise RuntimeError("Validated invoice and threshold currencies must not be None.")
         if inv_currency != threshold_currency:
             findings.append(
                 RuleFinding(
@@ -252,23 +279,24 @@ def evaluate_reconciliation(
                 )
             )
         elif invoice.amount_minor > context.approval_threshold_minor:
+            threshold_fmt = format_minor_units(
+                context.approval_threshold_minor, threshold_currency
+            )
             findings.append(
                 RuleFinding(
                     rule_id=RuleId.RULE_HIGH_VALUE_THRESHOLD,
                     reason_code=ReasonCode.ABOVE_APPROVAL_THRESHOLD,
                     explanation=(
                         f"Invoice amount {format_minor_units(invoice.amount_minor, inv_currency)} "
-                        "exceeds approval threshold "
-                        f"{format_minor_units(
-                            context.approval_threshold_minor, threshold_currency
-                        )}."
+                        f"exceeds approval threshold {threshold_fmt}."
                     ),
                 )
             )
 
     # 8. Exact match when no findings fired
     if not findings:
-        assert inv_currency is not None and po is not None
+        if inv_currency is None or po is None:
+            raise RuntimeError("Exact match requires validated currency and purchase order.")
         return ReconciliationDecision(
             status=DecisionStatus.MATCHED,
             rule_id=RuleId.RULE_EXACT_MATCH,

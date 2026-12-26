@@ -1,4 +1,10 @@
-from app.rules.engine import evaluate_reconciliation
+"""Pure deterministic reconciliation engine and decision schemas.
+
+Note: Keep DB-backed persistence service (app.rules.service) out of this module
+so importing app.rules never triggers SQLAlchemy or database model imports.
+"""
+
+from app.rules.engine import ENGINE_VERSION, evaluate_reconciliation
 from app.rules.schemas import (
     DecisionStatus,
     InvoiceInput,
@@ -10,25 +16,11 @@ from app.rules.schemas import (
     RuleId,
     VendorInput,
 )
-from app.rules.service import (
-    AUDIT_ACTOR_ID_ENGINE,
-    AUDIT_ACTOR_TYPE_SYSTEM,
-    AUDIT_EVENT_TYPE_EVALUATED,
-    FINAL_CASE_STATUSES,
-    ImmutableCaseDecisionError,
-    InvoiceNotFoundError,
-    reconcile_invoice,
-)
 
 __all__ = [
-    "AUDIT_ACTOR_ID_ENGINE",
-    "AUDIT_ACTOR_TYPE_SYSTEM",
-    "AUDIT_EVENT_TYPE_EVALUATED",
-    "FINAL_CASE_STATUSES",
+    "ENGINE_VERSION",
     "DecisionStatus",
-    "ImmutableCaseDecisionError",
     "InvoiceInput",
-    "InvoiceNotFoundError",
     "PurchaseOrderInput",
     "ReasonCode",
     "ReconciliationContext",
@@ -37,5 +29,4 @@ __all__ = [
     "RuleId",
     "VendorInput",
     "evaluate_reconciliation",
-    "reconcile_invoice",
 ]

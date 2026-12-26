@@ -9,7 +9,11 @@ from app.core.currency import validate_currency_code
 
 
 class DecisionStatus(StrEnum):
-    """Primary reconciliation verdict statuses emitted by the rules engine."""
+    """Primary reconciliation verdict statuses emitted by the rules engine.
+
+    Per AGENTS.md §4, every flagged EXCEPTION automatically routes to
+    PENDING_APPROVAL so human review is mandatory before final resolution.
+    """
 
     MATCHED = "MATCHED"
     PENDING_APPROVAL = "PENDING_APPROVAL"
@@ -23,6 +27,7 @@ class RuleId(StrEnum):
     RULE_VENDOR_NOT_FOUND = "RULE_VENDOR_NOT_FOUND"
     RULE_IBAN_MISMATCH = "RULE_IBAN_MISMATCH"
     RULE_PO_NOT_FOUND = "RULE_PO_NOT_FOUND"
+    RULE_PO_ALREADY_CONSUMED = "RULE_PO_ALREADY_CONSUMED"
     RULE_CURRENCY_MISMATCH = "RULE_CURRENCY_MISMATCH"
     RULE_AMOUNT_MISMATCH = "RULE_AMOUNT_MISMATCH"
     RULE_HIGH_VALUE_THRESHOLD = "RULE_HIGH_VALUE_THRESHOLD"
@@ -37,6 +42,7 @@ class ReasonCode(StrEnum):
     VENDOR_NOT_FOUND = "VENDOR_NOT_FOUND"
     IBAN_MISMATCH = "IBAN_MISMATCH"
     PO_NOT_FOUND = "PO_NOT_FOUND"
+    PO_ALREADY_CONSUMED = "PO_ALREADY_CONSUMED"
     CURRENCY_MISMATCH = "CURRENCY_MISMATCH"
     AMOUNT_MISMATCH = "AMOUNT_MISMATCH"
     ABOVE_APPROVAL_THRESHOLD = "ABOVE_APPROVAL_THRESHOLD"
@@ -109,6 +115,7 @@ class ReconciliationContext(BaseModel):
     vendor: VendorInput | None = None
     purchase_order: PurchaseOrderInput | None = None
     duplicate_invoice_id: uuid.UUID | None = None
+    po_consumed_by_invoice_id: uuid.UUID | None = None
     approval_threshold_minor: int = 50_000
     approval_threshold_currency: str = "EUR"
 
@@ -118,6 +125,7 @@ class RuleFinding(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
+    status: DecisionStatus = DecisionStatus.PENDING_APPROVAL
     rule_id: RuleId
     reason_code: ReasonCode
     explanation: str
