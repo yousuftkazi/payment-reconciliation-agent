@@ -11,7 +11,7 @@ from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.db.enums import ReconciliationStatus
+from app.db.enums import IdempotencyStatus, ReconciliationStatus
 from app.db.models import Invoice, PurchaseOrder, ReconciliationCase, Vendor
 from tests.conftest import (
     drop_test_database,
@@ -26,6 +26,7 @@ EXPECTED_TABLES = {
     "invoices",
     "reconciliation_cases",
     "audit_events",
+    "idempotency_keys",
 }
 
 
@@ -134,6 +135,23 @@ def test_alembic_upgrade_head_creates_all_tables_and_constraints(
     audit_cols = {col["name"]: col for col in inspector.get_columns("audit_events")}
     assert "updated_at" not in audit_cols
     assert isinstance(audit_cols["payload"]["type"], JSONB)
+
+    idem_cols = {col["name"]: col for col in inspector.get_columns("idempotency_keys")}
+    assert isinstance(idem_cols["status"]["type"], PG_ENUM)
+    assert idem_cols["status"]["type"].name == "idempotency_status"
+    assert tuple(idem_cols["status"]["type"].enums) == tuple(
+        status.value for status in IdempotencyStatus
+    )
+    assert isinstance(idem_cols["response_body"]["type"], JSONB)
+    idem_uniques = [
+        uq["column_names"] for uq in inspector.get_unique_constraints("idempotency_keys")
+    ]
+    assert ["tenant_id", "endpoint", "idempotency_key"] in idem_uniques
+    idem_checks = {ck["name"] for ck in inspector.get_check_constraints("idempotency_keys")}
+    assert {
+        "ck_idempotency_keys_request_fingerprint_sha256_len",
+        "ck_idempotency_keys_response_status_code_http",
+    } <= idem_checks
 
 
 def test_alembic_downgrade_upgrade_roundtrip_and_zero_drift() -> None:
@@ -412,4 +430,4 @@ def test_alembic_version_table_at_head(
 ) -> None:
     with test_engine.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == "0002_source_refs_object_default"
+    assert version == "0003_add_idempotency_keys"

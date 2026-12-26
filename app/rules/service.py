@@ -133,12 +133,15 @@ def reconcile_invoice(
     *,
     approval_threshold_minor: int | None = None,
     approval_threshold_currency: str | None = None,
+    commit: bool = True,
 ) -> ReconciliationDecision:
     """Evaluate and durably persist a reconciliation decision in one transaction.
 
-    Transaction contract: This function owns the commit boundary — it explicitly
-    commits on success and rolls back on any error, even if a prior SELECT on
-    ``session`` triggered SQLAlchemy 2.x autobegin.
+    Transaction contract: When ``commit=True`` (default), this function owns the
+    commit boundary — it explicitly commits on success and rolls back on any
+    error, even if a prior SELECT on ``session`` triggered SQLAlchemy 2.x
+    autobegin. When ``commit=False``, it only flushes so callers (such as
+    atomic HTTP ingestion) can commit or roll back everything together.
 
     Security contract: ``approval_threshold_minor`` and ``approval_threshold_currency``
     are internal/test-only overrides. Phase 3+ HTTP endpoints, MCP tools, and LLM
@@ -307,9 +310,13 @@ def reconcile_invoice(
                 payload=audit_payload,
             )
         )
-        session.commit()
+        if commit:
+            session.commit()
+        else:
+            session.flush()
     except Exception:
-        session.rollback()
+        if commit:
+            session.rollback()
         raise
 
     return decision

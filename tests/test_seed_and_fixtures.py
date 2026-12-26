@@ -9,7 +9,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.db.models import AuditEvent, Invoice, PurchaseOrder, ReconciliationCase, Vendor
+from app.db.models import (
+    AuditEvent,
+    IdempotencyKey,
+    Invoice,
+    PurchaseOrder,
+    ReconciliationCase,
+    Vendor,
+)
 from scripts.seed_synthetic import compute_document_hash, load_fixtures, seed_database
 
 
@@ -177,7 +184,7 @@ def test_fixture_scenarios_and_guardrails(
         "expected_status",
         "expected_reason_code",
     )
-    for model in (Vendor, PurchaseOrder, Invoice, ReconciliationCase, AuditEvent):
+    for model in (Vendor, PurchaseOrder, Invoice, ReconciliationCase, AuditEvent, IdempotencyKey):
         table_cols = set(model.__table__.columns.keys())
         for forbidden in forbidden_meta_cols:
             assert forbidden not in table_cols, (

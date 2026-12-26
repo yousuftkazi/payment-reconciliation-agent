@@ -123,7 +123,7 @@ def db_session(
     with test_engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE audit_events, reconciliation_cases, "
+                "TRUNCATE TABLE idempotency_keys, audit_events, reconciliation_cases, "
                 "invoices, purchase_orders, vendors CASCADE"
             )
         )
