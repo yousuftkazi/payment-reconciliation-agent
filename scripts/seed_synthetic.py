@@ -10,7 +10,6 @@ import json
 import sys
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -49,9 +48,99 @@ def load_fixtures(fixtures_path: Path | None = None) -> dict[str, Any]:
     return data
 
 
+def _verify_no_vendor_drift(
+    session: Session, tenant_id: str, expected_rows: list[dict[str, Any]]
+) -> None:
+    existing_by_code = {
+        v.vendor_code: v
+        for v in session.scalars(select(Vendor).where(Vendor.tenant_id == tenant_id)).all()
+    }
+    for expected in expected_rows:
+        code = expected["vendor_code"]
+        existing = existing_by_code.get(code)
+        if existing is None:
+            continue
+        diffs: list[str] = []
+        for field in ("name", "approved_iban", "default_currency"):
+            actual_val = getattr(existing, field)
+            if actual_val != expected[field]:
+                diffs.append(f"{field}: db={actual_val!r} != fixture={expected[field]!r}")
+        if diffs:
+            raise ValueError(
+                f"Seed drift detected for vendor {code!r} ({'; '.join(diffs)}). "
+                "Reset the database before re-seeding."
+            )
+
+
+def _verify_no_po_drift(
+    session: Session, tenant_id: str, expected_rows: list[dict[str, Any]]
+) -> None:
+    existing_by_po = {
+        po.po_number: po
+        for po in session.scalars(
+            select(PurchaseOrder).where(PurchaseOrder.tenant_id == tenant_id)
+        ).all()
+    }
+    for expected in expected_rows:
+        po_number = expected["po_number"]
+        existing = existing_by_po.get(po_number)
+        if existing is None:
+            continue
+        diffs: list[str] = []
+        for field in ("vendor_id", "amount_minor", "currency"):
+            actual_val = getattr(existing, field)
+            if actual_val != expected[field]:
+                diffs.append(f"{field}: db={actual_val!r} != fixture={expected[field]!r}")
+        if diffs:
+            raise ValueError(
+                f"Seed drift detected for purchase order {po_number!r} ({'; '.join(diffs)}). "
+                "Reset the database before re-seeding."
+            )
+
+
+def _verify_no_invoice_drift(
+    session: Session, tenant_id: str, expected_rows: list[dict[str, Any]]
+) -> None:
+    existing_invoices = session.scalars(
+        select(Invoice).where(Invoice.tenant_id == tenant_id)
+    ).all()
+    existing_by_key = {(inv.invoice_number, inv.source_filename): inv for inv in existing_invoices}
+    existing_by_hash = {inv.document_hash: inv for inv in existing_invoices}
+
+    compare_fields = (
+        "vendor_id",
+        "invoice_number",
+        "source_filename",
+        "po_number_ref",
+        "amount_minor",
+        "currency",
+        "extracted_iban",
+        "document_hash",
+        "raw_text",
+    )
+    for expected in expected_rows:
+        natural_key = (expected["invoice_number"], expected["source_filename"])
+        existing = existing_by_key.get(natural_key) or existing_by_hash.get(
+            expected["document_hash"]
+        )
+        if existing is None:
+            continue
+        diffs: list[str] = []
+        for field in compare_fields:
+            actual_val = getattr(existing, field)
+            if actual_val != expected[field]:
+                diffs.append(f"{field}: db={actual_val!r} != fixture={expected[field]!r}")
+        if diffs:
+            raise ValueError(
+                f"Seed drift detected for invoice {natural_key!r} ({'; '.join(diffs)}). "
+                "Reset the database before re-seeding."
+            )
+
+
 def seed_database(session: Session, fixtures_path: Path | None = None) -> SeedSummary:
     """Idempotently seed synthetic vendors, purchase orders, and invoices.
 
+    Raises ValueError if existing rows in the DB diverge from fixtures on any natural key.
     Leaves reconciliation_cases intentionally empty so Phase 2 computes verdicts.
     """
     data = load_fixtures(fixtures_path)
@@ -79,6 +168,8 @@ def seed_database(session: Session, fixtures_path: Path | None = None) -> SeedSu
             .returning(Vendor.id)
         )
         vendors_inserted = len(session.scalars(stmt).all())
+        if vendors_inserted < len(vendor_rows):
+            _verify_no_vendor_drift(session, tenant_id, vendor_rows)
 
     vendor_id_by_code = {
         row.vendor_code: row.id
@@ -112,6 +203,8 @@ def seed_database(session: Session, fixtures_path: Path | None = None) -> SeedSu
             .returning(PurchaseOrder.id)
         )
         purchase_orders_inserted = len(session.scalars(stmt).all())
+        if purchase_orders_inserted < len(po_rows):
+            _verify_no_po_drift(session, tenant_id, po_rows)
 
     invoice_rows: list[dict[str, Any]] = []
     for invoice in data["invoices"]:
@@ -122,25 +215,26 @@ def seed_database(session: Session, fixtures_path: Path | None = None) -> SeedSu
             )
         vendor_id = vendor_id_by_code[vendor_code] if vendor_code is not None else None
         raw_text = str(invoice["raw_text"])
-        row: dict[str, Any] = {
-            "id": uuid.uuid4(),
-            "tenant_id": tenant_id,
-            "vendor_id": vendor_id,
-            "invoice_number": invoice["invoice_number"],
-            "po_number_ref": invoice.get("po_number_ref"),
-            "amount_minor": int(invoice["amount_minor"]),
-            "currency": validate_currency_code(invoice["currency"]),
-            "extracted_iban": invoice.get("extracted_iban"),
-            "document_hash": compute_document_hash(raw_text),
-            "raw_text": raw_text,
-            "source_filename": invoice["source_filename"],
-        }
-        if invoice.get("created_at") is not None:
-            row["created_at"] = datetime.fromisoformat(str(invoice["created_at"]))
-        invoice_rows.append(row)
+        invoice_rows.append(
+            {
+                "id": uuid.uuid4(),
+                "tenant_id": tenant_id,
+                "vendor_id": vendor_id,
+                "invoice_number": invoice["invoice_number"],
+                "po_number_ref": invoice.get("po_number_ref"),
+                "amount_minor": int(invoice["amount_minor"]),
+                "currency": validate_currency_code(invoice["currency"]),
+                "extracted_iban": invoice.get("extracted_iban"),
+                "document_hash": compute_document_hash(raw_text),
+                "raw_text": raw_text,
+                "source_filename": invoice["source_filename"],
+            }
+        )
 
     invoices_inserted = 0
     if invoice_rows:
+        # Check natural-key drift before insert so raw_text edits fail instead of adding extra rows
+        _verify_no_invoice_drift(session, tenant_id, invoice_rows)
         stmt = (
             pg_insert(Invoice)
             .values(invoice_rows)
@@ -148,6 +242,8 @@ def seed_database(session: Session, fixtures_path: Path | None = None) -> SeedSu
             .returning(Invoice.id)
         )
         invoices_inserted = len(session.scalars(stmt).all())
+        if invoices_inserted < len(invoice_rows):
+            _verify_no_invoice_drift(session, tenant_id, invoice_rows)
 
     session.flush()
     return SeedSummary(

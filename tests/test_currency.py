@@ -76,6 +76,7 @@ def test_default_settings_independent_of_env(monkeypatch: pytest.MonkeyPatch) ->
         "APPROVAL_THRESHOLD_CURRENCY",
         "DB_CONNECT_TIMEOUT_SECONDS",
         "DEFAULT_TENANT_ID",
+        "TEST_DATABASE_URL",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -83,9 +84,17 @@ def test_default_settings_independent_of_env(monkeypatch: pytest.MonkeyPatch) ->
     assert settings.approval_threshold_minor == 50_000
     assert settings.approval_threshold_currency == "EUR"
     assert settings.db_connect_timeout_seconds == 3
+    assert settings.test_database_url is None
 
     monkeypatch.setenv("APPROVAL_THRESHOLD_MINOR", "75000")
     monkeypatch.setenv("APPROVAL_THRESHOLD_CURRENCY", "USD")
+    monkeypatch.setenv(
+        "TEST_DATABASE_URL", "postgresql+psycopg://recon:recon@localhost:5432/custom_test"
+    )
     overridden = Settings(_env_file=None)
     assert overridden.approval_threshold_minor == 75_000
     assert overridden.approval_threshold_currency == "USD"
+    assert (
+        overridden.test_database_url
+        == "postgresql+psycopg://recon:recon@localhost:5432/custom_test"
+    )

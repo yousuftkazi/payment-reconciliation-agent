@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     )
 
     database_url: str = "postgresql+psycopg://recon:recon@localhost:5432/recon_db"
+    test_database_url: str | None = None
     db_connect_timeout_seconds: int = Field(default=3, gt=0)
     approval_threshold_minor: int = Field(default=50_000, gt=0)
     approval_threshold_currency: str = "EUR"

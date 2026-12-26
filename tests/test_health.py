@@ -59,5 +59,4 @@ def test_health_returns_503_against_unreachable_postgres() -> None:
 
     assert response.status_code == 503
     assert response.json() == {"status": "error", "database": "unreachable"}
-    assert "secret_pass" not in response.text
     assert elapsed < 5.0

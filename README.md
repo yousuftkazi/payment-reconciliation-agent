@@ -70,6 +70,8 @@ docker compose up -d --wait
 uv run alembic upgrade head
 ```
 
+> **Migration policy:** `0001_initial_schema` is frozen once pushed. All future schema changes (Phase 2+) must be added as new Alembic revisions rather than editing `0001_initial_schema.py`.
+
 ### 3. Seed Synthetic B2B Fixtures
 
 The seeder is idempotent (`INSERT ... ON CONFLICT DO NOTHING`) and intentionally leaves `reconciliation_cases` empty for Phase 2:

@@ -19,11 +19,12 @@ _SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 def get_test_database_url() -> str:
     """Resolve and validate the isolated test database URL (must end in '_test')."""
-    explicit = os.getenv("TEST_DATABASE_URL")
+    settings = get_settings()
+    explicit = os.getenv("TEST_DATABASE_URL") or settings.test_database_url
     if explicit:
         url = make_url(explicit)
     else:
-        base_url = make_url(get_settings().database_url)
+        base_url = make_url(settings.database_url)
         db_name = base_url.database or "recon_db"
         test_db_name = db_name if db_name.endswith("_test") else f"{db_name}_test"
         url = base_url.set(database=test_db_name)
@@ -38,10 +39,11 @@ def get_test_database_url() -> str:
     return url.render_as_string(hide_password=False)
 
 
-def _ensure_test_database_exists(test_db_url: str) -> None:
+def ensure_test_database_exists(test_db_url: str) -> None:
     url = make_url(test_db_url)
     db_name = url.database
-    assert db_name is not None and db_name.endswith("_test")
+    if not db_name or not db_name.endswith("_test") or not _SAFE_DB_NAME_RE.match(db_name):
+        raise RuntimeError(f"Refusing to create unsafe/non-test database: {db_name!r}")
 
     admin_url = url.set(database="postgres")
     admin_engine = create_engine(
@@ -61,6 +63,25 @@ def _ensure_test_database_exists(test_db_url: str) -> None:
         admin_engine.dispose()
 
 
+def drop_test_database(test_db_url: str) -> None:
+    url = make_url(test_db_url)
+    db_name = url.database
+    if not db_name or not db_name.endswith("_test") or not _SAFE_DB_NAME_RE.match(db_name):
+        raise RuntimeError(f"Refusing to drop unsafe/non-test database: {db_name!r}")
+
+    admin_url = url.set(database="postgres")
+    admin_engine = create_engine(
+        admin_url,
+        isolation_level="AUTOCOMMIT",
+        connect_args={"connect_timeout": 3},
+    )
+    try:
+        with admin_engine.connect() as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
+    finally:
+        admin_engine.dispose()
+
+
 def get_alembic_config(database_url: str | None = None) -> Config:
     target_url = database_url or get_test_database_url()
     config = Config(str(REPO_ROOT / "alembic.ini"))
@@ -72,7 +93,7 @@ def get_alembic_config(database_url: str | None = None) -> Config:
 @pytest.fixture(scope="session")
 def test_engine() -> Generator[Engine, None, None]:
     test_db_url = get_test_database_url()
-    _ensure_test_database_exists(test_db_url)
+    ensure_test_database_exists(test_db_url)
     eng = create_engine(
         test_db_url,
         pool_pre_ping=True,

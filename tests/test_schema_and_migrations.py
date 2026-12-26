@@ -3,16 +3,22 @@ from pathlib import Path
 
 import pytest
 from alembic import command
-from sqlalchemy import BigInteger, String, inspect, text
+from sqlalchemy import BigInteger, String, create_engine, inspect, text
 from sqlalchemy.dialects.postgresql import ENUM as PG_ENUM
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Engine
+from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.enums import ReconciliationStatus
 from app.db.models import Invoice, PurchaseOrder, ReconciliationCase, Vendor
-from tests.conftest import get_alembic_config
+from tests.conftest import (
+    drop_test_database,
+    ensure_test_database_exists,
+    get_alembic_config,
+    get_test_database_url,
+)
 
 EXPECTED_TABLES = {
     "vendors",
@@ -130,18 +136,29 @@ def test_alembic_upgrade_head_creates_all_tables_and_constraints(
     assert isinstance(audit_cols["payload"]["type"], JSONB)
 
 
-def test_alembic_downgrade_upgrade_roundtrip_and_zero_drift(
-    test_engine: Engine, migrated_database: None
-) -> None:
-    cfg = get_alembic_config()
-    command.downgrade(cfg, "base")
-    assert EXPECTED_TABLES.isdisjoint(set(inspect(test_engine).get_table_names()))
+def test_alembic_downgrade_upgrade_roundtrip_and_zero_drift() -> None:
+    base_url = make_url(get_test_database_url())
+    throwaway_name = f"recon_roundtrip_{uuid.uuid4().hex[:8]}_test"
+    throwaway_url = base_url.set(database=throwaway_name).render_as_string(hide_password=False)
 
-    command.upgrade(cfg, "head")
-    assert EXPECTED_TABLES.issubset(set(inspect(test_engine).get_table_names()))
+    ensure_test_database_exists(throwaway_url)
+    throwaway_engine = create_engine(throwaway_url, connect_args={"connect_timeout": 3})
+    try:
+        cfg = get_alembic_config(throwaway_url)
+        command.upgrade(cfg, "head")
+        assert EXPECTED_TABLES.issubset(set(inspect(throwaway_engine).get_table_names()))
 
-    # Verifies zero model-vs-migration drift on the live schema.
-    command.check(cfg)
+        command.downgrade(cfg, "base")
+        assert EXPECTED_TABLES.isdisjoint(set(inspect(throwaway_engine).get_table_names()))
+
+        command.upgrade(cfg, "head")
+        assert EXPECTED_TABLES.issubset(set(inspect(throwaway_engine).get_table_names()))
+
+        # Verifies zero model-vs-migration drift on the throwaway database.
+        command.check(cfg)
+    finally:
+        throwaway_engine.dispose()
+        drop_test_database(throwaway_url)
 
 
 @pytest.mark.parametrize("bad_amount", [0, -100])

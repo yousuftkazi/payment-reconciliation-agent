@@ -68,6 +68,53 @@ def test_seed_raises_value_error_on_unknown_invoice_vendor(
         seed_database(db_session, fixtures_path=fixture_file)
 
 
+def test_seed_detects_fixture_drift_on_existing_rows(
+    db_session: Session, tmp_path: Path
+) -> None:
+    base = load_fixtures()
+    base_file = tmp_path / "base.json"
+    base_file.write_text(json.dumps(base), encoding="utf-8")
+
+    seed_database(db_session, fixtures_path=base_file)
+    db_session.commit()
+
+    # 1. Vendor drift
+    vendor_drift = json.loads(json.dumps(base))
+    vendor_drift["vendors"][0]["approved_iban"] = "DE00999999999999999999"
+    vendor_file = tmp_path / "vendor_drift.json"
+    vendor_file.write_text(json.dumps(vendor_drift), encoding="utf-8")
+    with pytest.raises(ValueError, match="Seed drift detected for vendor"):
+        seed_database(db_session, fixtures_path=vendor_file)
+    db_session.rollback()
+
+    # 2. Purchase order drift
+    po_drift = json.loads(json.dumps(base))
+    po_drift["purchase_orders"][0]["amount_minor"] = 99999
+    po_file = tmp_path / "po_drift.json"
+    po_file.write_text(json.dumps(po_drift), encoding="utf-8")
+    with pytest.raises(ValueError, match="Seed drift detected for purchase order"):
+        seed_database(db_session, fixtures_path=po_file)
+    db_session.rollback()
+
+    # 3. Invoice amount drift (same raw_text / document_hash)
+    inv_amount_drift = json.loads(json.dumps(base))
+    inv_amount_drift["invoices"][0]["amount_minor"] = 12345
+    inv_amount_file = tmp_path / "inv_amount_drift.json"
+    inv_amount_file.write_text(json.dumps(inv_amount_drift), encoding="utf-8")
+    with pytest.raises(ValueError, match="Seed drift detected for invoice"):
+        seed_database(db_session, fixtures_path=inv_amount_file)
+    db_session.rollback()
+
+    # 4. Invoice raw_text drift (same invoice_number + source_filename, new hash)
+    inv_text_drift = json.loads(json.dumps(base))
+    inv_text_drift["invoices"][0]["raw_text"] += "\nEdited line"
+    inv_text_file = tmp_path / "inv_text_drift.json"
+    inv_text_file.write_text(json.dumps(inv_text_drift), encoding="utf-8")
+    with pytest.raises(ValueError, match="Seed drift detected for invoice"):
+        seed_database(db_session, fixtures_path=inv_text_file)
+    db_session.rollback()
+
+
 def test_duplicate_invoice_number_allowed_but_duplicate_document_hash_rejected(
     db_session: Session,
 ) -> None:
@@ -75,15 +122,12 @@ def test_duplicate_invoice_number_allowed_but_duplicate_document_hash_rejected(
     db_session.commit()
 
     duplicate_rows = db_session.scalars(
-        select(Invoice)
-        .where(Invoice.invoice_number == "INV-NS-2026-1001")
-        .order_by(Invoice.created_at.asc())
+        select(Invoice).where(Invoice.invoice_number == "INV-NS-2026-1001")
     ).all()
     assert len(duplicate_rows) == 2
     assert duplicate_rows[0].tenant_id == duplicate_rows[1].tenant_id
     assert duplicate_rows[0].vendor_id == duplicate_rows[1].vendor_id
     assert duplicate_rows[0].document_hash != duplicate_rows[1].document_hash
-    assert duplicate_rows[0].created_at < duplicate_rows[1].created_at
 
     existing = duplicate_rows[0]
     collision = Invoice(
@@ -173,6 +217,9 @@ def test_fixture_scenarios_and_guardrails(
         assert inv["currency"] == po.currency
 
     # Verify duplicate fixture doesn't leak its answer in raw_text and declares ordering metadata
+    original_fixture = next(
+        inv for inv in fixtures["invoices"] if inv["scenario"]["scenario_id"] == "SCN-EXACT-001"
+    )
     duplicate_fixture = next(
         inv
         for inv in fixtures["invoices"]
@@ -181,6 +228,11 @@ def test_fixture_scenarios_and_guardrails(
     assert "duplicate" not in duplicate_fixture["raw_text"].lower()
     assert "resubmission" not in duplicate_fixture["raw_text"].lower()
     assert duplicate_fixture["scenario"]["expected_original_ref"] == "SCN-EXACT-001"
+    assert (
+        original_fixture["scenario"]["processing_order"]
+        < duplicate_fixture["scenario"]["processing_order"]
+    )
+    assert all("created_at" not in inv for inv in fixtures["invoices"])
 
     # Verify high-value fixture matches threshold currency and exceeds threshold
     high_value_fixture = next(
@@ -207,6 +259,7 @@ def test_fixture_scenarios_and_guardrails(
 
     po_row = pos_by_number[injection_row.po_number_ref]
     assert injection_row.amount_minor != po_row.amount_minor
+    assert injection_fixture["scenario"].get("po_sharing_policy")
 
     # Verify suspicious IBAN differs from vendor.approved_iban
     suspicious_fixture = next(
