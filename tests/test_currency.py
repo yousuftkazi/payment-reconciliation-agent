@@ -83,6 +83,11 @@ def test_default_settings_independent_of_env(monkeypatch: pytest.MonkeyPatch) ->
         "LLM_TIMEOUT_MS",
         "LLM_MAX_RETRIES",
         "LLM_EXPLANATION_ENABLED",
+        "JWT_SECRET_KEY",
+        "JWT_ALGORITHM",
+        "JWT_ISSUER",
+        "JWT_AUDIENCE",
+        "MAX_INVOICE_TEXT_CHARS",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -93,6 +98,11 @@ def test_default_settings_independent_of_env(monkeypatch: pytest.MonkeyPatch) ->
     assert settings.test_database_url is None
     assert settings.llm_provider == "gemini"
     assert settings.llm_model == "gemini-helium"
+    assert settings.jwt_secret_key is None
+    assert settings.jwt_algorithm == "HS256"
+    assert settings.jwt_issuer == "payment-reconciliation-agent"
+    assert settings.jwt_audience == "payment-reconciliation-api"
+    assert settings.max_invoice_text_chars == 32_000
     assert settings.gemini_api_key is None
     assert settings.llm_timeout_ms == 30_000
     assert settings.llm_max_retries == 3

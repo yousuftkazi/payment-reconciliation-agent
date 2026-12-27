@@ -1,8 +1,9 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import text
@@ -14,6 +15,8 @@ from app.api.deps import close_cached_llm_gateway
 from app.api.routes import cases, invoices
 from app.db.session import get_db
 from app.mcp import create_mcp_http_app, mcp_server
+
+logger = logging.getLogger(__name__)
 
 mcp_http_app = create_mcp_http_app(mcp_server)
 
@@ -37,6 +40,15 @@ app = FastAPI(
     version="0.1.0",
     lifespan=_lifespan,
 )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    """Fail closed without leaking credentials, Authorization headers, or stack traces."""
+    logger.error("Unhandled API exception (%s)", type(exc).__name__)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error."})
+
+
 app.include_router(invoices.router)
 app.include_router(cases.router)
 
@@ -47,7 +59,7 @@ app.include_router(cases.router)
     responses={503: {"model": HealthResponse}},
 )
 def health_check(db: Annotated[Session, Depends(get_db)]) -> HealthResponse | JSONResponse:
-    """Verify API and PostgreSQL database connectivity."""
+    """Verify API and PostgreSQL database connectivity (unauthenticated)."""
     try:
         db.execute(text("SELECT 1"))
     except SQLAlchemyError:

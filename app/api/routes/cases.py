@@ -6,7 +6,13 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_actor_context, get_idempotency_key, get_tenant_id
+from app.api.deps import (
+    AuthPrincipal,
+    get_idempotency_key,
+    get_reviewer_actor_context,
+    get_tenant_db,
+    require_case_reader,
+)
 from app.api.idempotency import (
     IDEMPOTENCY_REPLAY_HEADER,
     IdempotencyConflictError,
@@ -28,7 +34,6 @@ from app.api.schemas import (
 from app.core.config import get_settings
 from app.db.enums import ReconciliationStatus
 from app.db.models import AuditEvent, Invoice, ReconciliationCase, Vendor
-from app.db.session import get_db
 from app.rules.approval import (
     APPROVABLE_CASE_STATUSES,
     ApprovalAuthorizationError,
@@ -43,14 +48,15 @@ router = APIRouter(prefix="/v1/reconciliation-cases", tags=["reconciliation-case
 
 @router.get("", response_model=ReconciliationCaseListResponse)
 def list_reconciliation_cases(
-    db: Annotated[Session, Depends(get_db)],
-    tenant_id: Annotated[str, Depends(get_tenant_id)],
+    db: Annotated[Session, Depends(get_tenant_db)],
+    principal: Annotated[AuthPrincipal, Depends(require_case_reader)],
     status: Annotated[ReconciliationStatus | None, Query()] = None,
     reason_code: Annotated[ReasonCode | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ReconciliationCaseListResponse:
     """List reconciliation cases scoped strictly to the caller's tenant."""
+    tenant_id = principal.tenant_id
     filters = [ReconciliationCase.tenant_id == tenant_id]
     if status is not None:
         filters.append(ReconciliationCase.status == status)
@@ -76,8 +82,8 @@ def list_reconciliation_cases(
 
 @router.get("/pending", response_model=PendingApprovalListResponse)
 def list_pending_approval_cases(
-    db: Annotated[Session, Depends(get_db)],
-    tenant_id: Annotated[str, Depends(get_tenant_id)],
+    db: Annotated[Session, Depends(get_tenant_db)],
+    principal: Annotated[AuthPrincipal, Depends(require_case_reader)],
     reason_code: Annotated[ReasonCode | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -86,6 +92,7 @@ def list_pending_approval_cases(
 
     Explicitly excludes ``Invoice.raw_text`` document bodies from queue items.
     """
+    tenant_id = principal.tenant_id
     pending_statuses = tuple(APPROVABLE_CASE_STATUSES)
     filters = [
         ReconciliationCase.tenant_id == tenant_id,
@@ -165,10 +172,11 @@ def list_pending_approval_cases(
 @router.get("/{case_id}", response_model=ReconciliationCaseDetailResponse)
 def get_reconciliation_case(
     case_id: uuid.UUID,
-    db: Annotated[Session, Depends(get_db)],
-    tenant_id: Annotated[str, Depends(get_tenant_id)],
+    db: Annotated[Session, Depends(get_tenant_db)],
+    principal: Annotated[AuthPrincipal, Depends(require_case_reader)],
 ) -> ReconciliationCaseDetailResponse:
     """Return a reconciliation case, linked invoice summary, and append-only audit trail."""
+    tenant_id = principal.tenant_id
     case = db.scalar(
         select(ReconciliationCase).where(
             ReconciliationCase.tenant_id == tenant_id,
@@ -217,8 +225,8 @@ def get_reconciliation_case(
 def decide_reconciliation_case(
     case_id: uuid.UUID,
     payload: CaseDecisionRequest,
-    db: Annotated[Session, Depends(get_db)],
-    actor: Annotated[ActorContext, Depends(get_actor_context)],
+    db: Annotated[Session, Depends(get_tenant_db)],
+    actor: Annotated[ActorContext, Depends(get_reviewer_actor_context)],
     idempotency_key: Annotated[str, Depends(get_idempotency_key)],
 ) -> CaseDecisionResponse | JSONResponse:
     """Record an idempotent, immutable human approval or rejection decision."""

@@ -7,7 +7,14 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_idempotency_key, get_llm_gateway, get_tenant_id
+from app.api.deps import (
+    AuthPrincipal,
+    get_idempotency_key,
+    get_llm_gateway,
+    get_tenant_db,
+    require_case_reader,
+    require_ingestor,
+)
 from app.api.idempotency import (
     IDEMPOTENCY_REPLAY_HEADER,
     IdempotencyConflictError,
@@ -28,9 +35,9 @@ from app.api.schemas import (
 from app.core.config import get_settings
 from app.db.enums import ReconciliationStatus
 from app.db.models import AuditEvent, Invoice, ReconciliationCase, Vendor
-from app.db.session import get_db
 from app.llm.gateway import LLMGateway
 from app.llm.parser import ExtractionParseError, parse_extracted_invoice
+from app.llm.sanitizer import detect_prompt_injection, sanitize_explanation_output
 from app.llm.schemas import (
     ExplanationInvoiceContext,
     LLMProviderError,
@@ -46,9 +53,10 @@ _EXTRACT_ENDPOINT: Final[str] = "POST /v1/invoices/extract"
 _AUDIT_EVENT_INVOICE_RECEIVED: Final[str] = "INVOICE_RECEIVED"
 _AUDIT_EVENT_LLM_EXTRACTION: Final[str] = "LLM_EXTRACTION_COMPLETED"
 _AUDIT_EVENT_LLM_EXPLANATION: Final[str] = "LLM_EXPLANATION_GENERATED"
+_AUDIT_EVENT_PROMPT_INJECTION: Final[str] = "PROMPT_INJECTION_DETECTED"
 _AUDIT_ACTOR_TYPE_SYSTEM: Final[str] = "SYSTEM"
 _AUDIT_ACTOR_TYPE_LLM: Final[str] = "LLM"
-_AUDIT_ACTOR_ID_INGESTION: Final[str] = "ingestion_api"
+_AUDIT_ACTOR_ID_INJECTION_GUARD: Final[str] = "prompt_injection_guard"
 ERROR_CODE_DOCUMENT_HASH_CONFLICT: Final[str] = "DOCUMENT_HASH_CONFLICT"
 
 
@@ -198,8 +206,8 @@ def _handle_existing_document(
 )
 def ingest_invoice(
     payload: InvoiceIngestRequest,
-    db: Annotated[Session, Depends(get_db)],
-    tenant_id: Annotated[str, Depends(get_tenant_id)],
+    db: Annotated[Session, Depends(get_tenant_db)],
+    principal: Annotated[AuthPrincipal, Depends(require_ingestor)],
     idempotency_key: Annotated[str, Depends(get_idempotency_key)],
 ) -> JSONResponse:
     """Idempotently ingest an invoice and run deterministic reconciliation atomically.
@@ -208,7 +216,9 @@ def ingest_invoice(
     unresolved ``vendor_code`` alone is ingested with ``vendor_id=None`` and
     routed to PENDING_APPROVAL (``RULE_VENDOR_NOT_FOUND``).
     """
+    tenant_id = principal.tenant_id
     settings = get_settings()
+    matched_injection_patterns = detect_prompt_injection(payload.raw_text)
     # payload.raw_text is already LF-canonicalized by InvoiceIngestRequest.
     doc_hash = compute_document_hash(payload.raw_text)
     fingerprint = compute_request_fingerprint(payload.model_dump(mode="json"))
@@ -304,8 +314,8 @@ def ingest_invoice(
                 entity_type="invoice",
                 entity_id=invoice.id,
                 event_type=_AUDIT_EVENT_INVOICE_RECEIVED,
-                actor_type=_AUDIT_ACTOR_TYPE_SYSTEM,
-                actor_id=_AUDIT_ACTOR_ID_INGESTION,
+                actor_type=principal.actor_type,
+                actor_id=principal.sub,
                 document_hash=invoice.document_hash,
                 payload={
                     "invoice_number": invoice.invoice_number,
@@ -317,10 +327,32 @@ def ingest_invoice(
                 },
             )
         )
+        if matched_injection_patterns:
+            db.add(
+                AuditEvent(
+                    tenant_id=tenant_id,
+                    entity_type="invoice",
+                    entity_id=invoice.id,
+                    event_type=_AUDIT_EVENT_PROMPT_INJECTION,
+                    actor_type=_AUDIT_ACTOR_TYPE_SYSTEM,
+                    actor_id=_AUDIT_ACTOR_ID_INJECTION_GUARD,
+                    document_hash=invoice.document_hash,
+                    payload={
+                        "matched_patterns": matched_injection_patterns,
+                        "llm_suspicious_flag": False,
+                    },
+                )
+            )
         db.flush()
 
         # Run deterministic reconciliation in the same transaction (never pass threshold overrides).
-        reconcile_invoice(db, tenant_id, invoice.id, commit=False)
+        reconcile_invoice(
+            db,
+            tenant_id,
+            invoice.id,
+            suspicious_instructions_detected=bool(matched_injection_patterns),
+            commit=False,
+        )
 
         case = db.scalar(
             select(ReconciliationCase).where(
@@ -386,8 +418,8 @@ def _resolve_extracted_vendor_id(
 )
 def extract_and_ingest_invoice(
     payload: InvoiceExtractRequest,
-    db: Annotated[Session, Depends(get_db)],
-    tenant_id: Annotated[str, Depends(get_tenant_id)],
+    db: Annotated[Session, Depends(get_tenant_db)],
+    principal: Annotated[AuthPrincipal, Depends(require_ingestor)],
     idempotency_key: Annotated[str, Depends(get_idempotency_key)],
     gateway: Annotated[LLMGateway, Depends(get_llm_gateway)],
 ) -> JSONResponse:
@@ -399,7 +431,9 @@ def extract_and_ingest_invoice(
     explanation executes outside any transaction, and Tx #3 commits the
     explanation and COMPLETED idempotency record.
     """
+    tenant_id = principal.tenant_id
     settings = get_settings()
+    matched_injection_patterns = detect_prompt_injection(payload.raw_text)
     doc_hash = compute_document_hash(payload.raw_text)
     fingerprint = compute_request_fingerprint(payload.model_dump(mode="json"))
 
@@ -579,8 +613,8 @@ def extract_and_ingest_invoice(
                 entity_type="invoice",
                 entity_id=invoice.id,
                 event_type=_AUDIT_EVENT_INVOICE_RECEIVED,
-                actor_type=_AUDIT_ACTOR_TYPE_SYSTEM,
-                actor_id=_AUDIT_ACTOR_ID_INGESTION,
+                actor_type=principal.actor_type,
+                actor_id=principal.sub,
                 document_hash=invoice.document_hash,
                 payload={
                     "invoice_number": invoice.invoice_number,
@@ -613,6 +647,27 @@ def extract_and_ingest_invoice(
                 },
             )
         )
+        injection_detected = bool(
+            matched_injection_patterns or extraction.extracted.suspicious_instructions_detected
+        )
+        if injection_detected:
+            db.add(
+                AuditEvent(
+                    tenant_id=tenant_id,
+                    entity_type="invoice",
+                    entity_id=invoice.id,
+                    event_type=_AUDIT_EVENT_PROMPT_INJECTION,
+                    actor_type=_AUDIT_ACTOR_TYPE_SYSTEM,
+                    actor_id=_AUDIT_ACTOR_ID_INJECTION_GUARD,
+                    document_hash=invoice.document_hash,
+                    payload={
+                        "matched_patterns": matched_injection_patterns,
+                        "llm_suspicious_flag": (
+                            extraction.extracted.suspicious_instructions_detected
+                        ),
+                    },
+                )
+            )
         db.flush()
 
         # Deterministic verdict computed inside the same tx (no caller threshold overrides).
@@ -620,9 +675,7 @@ def extract_and_ingest_invoice(
             db,
             tenant_id,
             invoice.id,
-            suspicious_instructions_detected=(
-                extraction.extracted.suspicious_instructions_detected
-            ),
+            suspicious_instructions_detected=injection_detected,
             commit=False,
         )
 
@@ -652,6 +705,15 @@ def extract_and_ingest_invoice(
 
         case_id = case.id
         invoice_id = invoice.id
+        allowed_ibans: list[str | None] = [invoice.extracted_iban]
+        if resolved_vendor_id is not None:
+            vendor_iban = db.scalar(
+                select(Vendor.approved_iban).where(
+                    Vendor.tenant_id == tenant_id,
+                    Vendor.id == resolved_vendor_id,
+                )
+            )
+            allowed_ibans.append(vendor_iban)
         explanation_ctx = ExplanationInvoiceContext(
             invoice_number=invoice.invoice_number,
             po_number_ref=invoice.po_number_ref,
@@ -680,7 +742,12 @@ def extract_and_ingest_invoice(
     if explanation_result is None:
         return JSONResponse(status_code=201, content=deterministic_body)
 
-    # Tx #3 (best-effort): append AI summary without clobbering deterministic figures
+    sanitized_explanation = sanitize_explanation_output(
+        explanation_result.explanation,
+        allowed_ibans=allowed_ibans,
+    )
+
+    # Tx #3 (best-effort): append sanitized AI summary without clobbering deterministic figures
     try:
         locked_case = db.scalar(
             select(ReconciliationCase)
@@ -702,7 +769,7 @@ def extract_and_ingest_invoice(
 
         if locked_case.status == ReconciliationStatus.PENDING_APPROVAL:
             deterministic_text = locked_case.explanation or ""
-            ai_summary = explanation_result.explanation.summary
+            ai_summary = sanitized_explanation.summary
             locked_case.explanation = (
                 f"{deterministic_text}\n\nAI Summary: {ai_summary}"
                 if deterministic_text
@@ -722,7 +789,7 @@ def extract_and_ingest_invoice(
                         **exp_usage.model_dump(mode="json"),
                         "summary": ai_summary,
                         "recommended_reviewer_checks": (
-                            explanation_result.explanation.recommended_reviewer_checks
+                            sanitized_explanation.recommended_reviewer_checks
                         ),
                     },
                 )
@@ -741,10 +808,11 @@ def extract_and_ingest_invoice(
 @router.get("/{invoice_id}", response_model=InvoiceDetailResponse)
 def get_invoice(
     invoice_id: uuid.UUID,
-    db: Annotated[Session, Depends(get_db)],
-    tenant_id: Annotated[str, Depends(get_tenant_id)],
+    db: Annotated[Session, Depends(get_tenant_db)],
+    principal: Annotated[AuthPrincipal, Depends(require_case_reader)],
 ) -> InvoiceDetailResponse:
     """Return a single invoice and its reconciliation case within the caller's tenant."""
+    tenant_id = principal.tenant_id
     invoice = db.scalar(
         select(Invoice).where(
             Invoice.tenant_id == tenant_id,

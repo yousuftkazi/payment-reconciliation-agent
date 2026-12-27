@@ -431,7 +431,7 @@ def test_alembic_version_table_at_head(
 ) -> None:
     with test_engine.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == "0004_audit_events_immutable"
+    assert version == "0005_enable_rls_and_app_role"
 
 
 def test_audit_events_db_immutability_trigger_blocks_update_and_delete(

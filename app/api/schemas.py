@@ -5,13 +5,15 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.config import get_settings
 from app.core.currency import validate_currency_code
 from app.core.hashing import canonicalize_raw_text, compute_document_hash
 from app.db.enums import ReconciliationStatus
+from app.llm.sanitizer import MAX_INVOICE_TEXT_CHARS, validate_raw_invoice_text
 from app.rules.schemas import ApprovalDecision, CaseDecisionRequest
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-MAX_RAW_TEXT_LENGTH = 200_000
+MAX_RAW_TEXT_LENGTH = MAX_INVOICE_TEXT_CHARS
 
 __all__ = [
     "ApprovalDecision",
@@ -50,7 +52,7 @@ class InvoiceIngestRequest(BaseModel):
     amount_minor: int
     currency: str
     extracted_iban: str | None = Field(default=None, max_length=34)
-    raw_text: str = Field(min_length=1, max_length=MAX_RAW_TEXT_LENGTH)
+    raw_text: str = Field(min_length=1)
     source_filename: str = Field(min_length=1, max_length=255)
     document_hash: str | None = None
 
@@ -83,6 +85,7 @@ class InvoiceIngestRequest(BaseModel):
     @field_validator("raw_text")
     @classmethod
     def _validate_raw_text(cls, value: str) -> str:
+        validate_raw_invoice_text(value, max_chars=get_settings().max_invoice_text_chars)
         canonical = canonicalize_raw_text(value)
         if not canonical.strip():
             raise ValueError("raw_text must not be blank.")
@@ -132,13 +135,14 @@ class InvoiceExtractRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    raw_text: str = Field(min_length=1, max_length=MAX_RAW_TEXT_LENGTH)
+    raw_text: str = Field(min_length=1)
     source_filename: str = Field(min_length=1, max_length=255)
     document_hash: str | None = None
 
     @field_validator("raw_text")
     @classmethod
     def _validate_raw_text(cls, value: str) -> str:
+        validate_raw_invoice_text(value, max_chars=get_settings().max_invoice_text_chars)
         canonical = canonicalize_raw_text(value)
         if not canonical.strip():
             raise ValueError("raw_text must not be blank.")

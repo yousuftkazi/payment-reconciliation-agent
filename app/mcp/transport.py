@@ -1,4 +1,4 @@
-"""Stateless Streamable HTTP transport and tenant-binding ASGI middleware for MCP."""
+"""Stateless Streamable HTTP transport and JWT auth ASGI middleware for MCP."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -8,19 +8,28 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.core.auth import (
+    ROLE_MCP_READER,
+    AuthenticationError,
+    extract_bearer_token,
+    verify_access_token,
+)
 from app.core.config import get_settings
-from app.mcp.context import current_tenant_id, validate_tenant_id
+from app.mcp.context import current_actor_identity, current_tenant_id
 from app.mcp.server import mcp_server
 
 _DEFAULT_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
 
 class MCPTenantBindingMiddleware:
-    """Bind validated X-Tenant-Id header to current_tenant_id for /mcp requests.
+    """Authenticate MCP HTTP requests via verified JWT and bind tenant ContextVar.
 
-    Security note: Phase 7 authentication middleware will replace the
-    X-Tenant-Id header check with verified JWT/bearer token claims and unify
-    401/403 status codes across /v1/* and /mcp.
+    Security invariants:
+    - Requires a single valid ``Authorization: Bearer <token>`` header (401 on failure).
+    - Requires the ``mcp_reader`` role (403 on insufficient permissions).
+    - Completely ignores any client-supplied ``X-Tenant-Id`` header; tenant scoping
+      comes exclusively from verified JWT claims.
+    - Always resets ``current_tenant_id`` in ``finally``.
     """
 
     def __init__(
@@ -80,32 +89,27 @@ class MCPTenantBindingMiddleware:
             await self._inner_app(scope, receive, send)
             return
 
-        tenant_headers = [
+        auth_headers = [
             header_value.decode("latin-1")
             for header_name, header_value in scope.get("headers", [])
-            if header_name.lower() == b"x-tenant-id"
+            if header_name.lower() == b"authorization"
         ]
-        if len(tenant_headers) > 1:
+        try:
+            token = extract_bearer_token(auth_headers)
+            principal = verify_access_token(token)
+        except AuthenticationError:
             response = JSONResponse(
-                status_code=400,
-                content={"detail": "Multiple X-Tenant-Id headers are not allowed."},
-            )
-            await response(scope, receive, send)
-            return
-        if len(tenant_headers) == 0:
-            response = JSONResponse(
-                status_code=400,
-                content={"detail": "Valid X-Tenant-Id header is required for MCP requests."},
+                status_code=401,
+                content={"detail": "Authentication required."},
+                headers={"WWW-Authenticate": "Bearer"},
             )
             await response(scope, receive, send)
             return
 
-        try:
-            tenant_id = validate_tenant_id(tenant_headers[0])
-        except ValueError:
+        if not principal.has_any_role((ROLE_MCP_READER,)):
             response = JSONResponse(
-                status_code=400,
-                content={"detail": "Valid X-Tenant-Id header is required for MCP requests."},
+                status_code=403,
+                content={"detail": "Insufficient permissions."},
             )
             await response(scope, receive, send)
             return
@@ -114,11 +118,13 @@ class MCPTenantBindingMiddleware:
         if path == trailing_slash_path:
             forward_scope = {**scope, "path": self._streamable_http_path}
 
-        token = current_tenant_id.set(tenant_id)
+        token_ctx = current_tenant_id.set(principal.tenant_id)
+        actor_ctx = current_actor_identity.set((principal.actor_type, principal.sub))
         try:
             await self._inner_app(forward_scope, receive, send)
         finally:
-            current_tenant_id.reset(token)
+            current_actor_identity.reset(actor_ctx)
+            current_tenant_id.reset(token_ctx)
 
 
 def create_mcp_http_app(
@@ -128,7 +134,7 @@ def create_mcp_http_app(
     host: str = "127.0.0.1",
     allowed_hosts: list[str] | None = None,
 ) -> MCPTenantBindingMiddleware:
-    """Create the stateless Streamable HTTP MCP ASGI app with tenant binding."""
+    """Create the stateless Streamable HTTP MCP ASGI app with JWT tenant binding."""
     return MCPTenantBindingMiddleware(
         server,
         streamable_http_path=streamable_http_path,

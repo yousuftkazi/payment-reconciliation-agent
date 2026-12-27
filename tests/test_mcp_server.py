@@ -31,6 +31,7 @@ from app.mcp.server import mcp_server, override_mcp_session_factory
 from app.mcp.transport import create_mcp_http_app
 from app.rules.service import reconcile_invoice
 from scripts.seed_synthetic import load_fixtures, seed_database
+from tests.auth_helpers import make_auth_headers, make_bearer_token
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_TOOLS = {
@@ -649,6 +650,15 @@ def test_mcp_sanitizes_db_error_and_audit_failure_does_not_mask_result(
 
     # Simulate a SQLAlchemy failure during read-only session query (I-2).
     class _BrokenSession:
+        def __init__(self) -> None:
+            self.info: dict[str, Any] = {}
+
+        def in_transaction(self) -> bool:
+            return False
+
+        def connection(self, **_kwargs: Any) -> Any:
+            raise OperationalError("SELECT 1", {}, Exception("sensitive-driver-detail"))
+
         def execute(self, *_args: Any, **_kwargs: Any) -> Any:
             raise OperationalError("SELECT 1", {}, Exception("sensitive-driver-detail"))
 
@@ -715,27 +725,31 @@ def test_mcp_streamable_http_mount_lifespan_and_2026_protocol(
                 "clientInfo": {"name": "pytest-client", "version": "0.1.0"},
             },
         }
-        # Missing, blank, or duplicate X-Tenant-Id must be rejected cleanly with 400 (M-1).
+        # Missing, malformed, or duplicate Authorization must be rejected with 401.
         missing = client.post("/mcp", headers=_MCP_HTTP_HEADERS, json=init_payload)
-        assert missing.status_code == 400
+        assert missing.status_code == 401
 
-        blank = client.post(
+        malformed = client.post(
             "/mcp",
-            headers={**_MCP_HTTP_HEADERS, "X-Tenant-Id": "   "},
+            headers={**_MCP_HTTP_HEADERS, "Authorization": "Bearer not-a-jwt"},
             json=init_payload,
         )
-        assert blank.status_code == 400
+        assert malformed.status_code == 401
 
+        valid_token = make_bearer_token(tenant_id, roles=("mcp_reader",))
         dup_headers = [
             ("accept", "application/json, text/event-stream"),
             ("content-type", "application/json"),
-            ("x-tenant-id", tenant_id),
-            ("x-tenant-id", "tenant_other"),
+            ("authorization", f"Bearer {valid_token}"),
+            ("authorization", f"Bearer {valid_token}"),
         ]
         dup_resp = client.post("/mcp", headers=dup_headers, json=init_payload)
-        assert dup_resp.status_code == 400
+        assert dup_resp.status_code == 401
 
-        tenant_headers = {**_MCP_HTTP_HEADERS, "X-Tenant-Id": tenant_id}
+        tenant_headers = {
+            **_MCP_HTTP_HEADERS,
+            **make_auth_headers(tenant_id, roles=("mcp_reader",)),
+        }
         init_resp = client.post("/mcp", headers=tenant_headers, json=init_payload)
         assert init_resp.status_code == 200
         assert "result" in init_resp.json()
@@ -792,7 +806,7 @@ def test_mcp_streamable_http_mount_lifespan_and_2026_protocol(
     with TestClient(app, base_url="http://127.0.0.1:8000", follow_redirects=False) as client:
         resp = client.post(
             "/mcp",
-            headers={**_MCP_HTTP_HEADERS, "X-Tenant-Id": tenant_id},
+            headers={**_MCP_HTTP_HEADERS, **make_auth_headers(tenant_id, roles=("mcp_reader",))},
             json={"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
         )
         assert resp.status_code == 200
@@ -824,7 +838,7 @@ def test_mcp_allowed_hosts_configurable(
     )
 
     payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
-    headers = {**_MCP_HTTP_HEADERS, "X-Tenant-Id": tenant_id}
+    headers = {**_MCP_HTTP_HEADERS, **make_auth_headers(tenant_id, roles=("mcp_reader",))}
     with TestClient(custom_fastapi, base_url="http://api:8000") as allowed_client:
         assert allowed_client.post("/mcp", headers=headers, json=payload).status_code == 200
     with TestClient(custom_fastapi, base_url="http://evil.example:8000") as blocked_client:

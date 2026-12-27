@@ -27,6 +27,7 @@ from app.db.models import (
     Vendor,
 )
 from app.db.session import get_db
+from tests.auth_helpers import make_auth_headers
 
 
 @pytest.fixture()
@@ -120,38 +121,31 @@ def _sample_payload(
 def test_missing_or_blank_required_headers_rejected(api_client: TestClient) -> None:
     payload = _sample_payload()
 
-    r_no_tenant = api_client.post(
+    r_no_auth = api_client.post(
         "/v1/invoices",
         json=payload,
         headers={"Idempotency-Key": "key-1"},
     )
-    assert r_no_tenant.status_code == 422
+    assert r_no_auth.status_code == 401
 
     r_no_idem = api_client.post(
         "/v1/invoices",
         json=payload,
-        headers={"X-Tenant-Id": "tenant_api_a"},
+        headers=make_auth_headers("tenant_api_a"),
     )
     assert r_no_idem.status_code == 422
 
     r_blank_idem = api_client.post(
         "/v1/invoices",
         json=payload,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "   "},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="   "),
     )
     assert r_blank_idem.status_code == 422
-
-    r_bad_tenant_chars = api_client.post(
-        "/v1/invoices",
-        json=payload,
-        headers={"X-Tenant-Id": "tenant with spaces!", "Idempotency-Key": "key-2"},
-    )
-    assert r_bad_tenant_chars.status_code == 422
 
     r_ctrl_idem = api_client.post(
         "/v1/invoices",
         json=payload,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "key\x00bad"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="key\x00bad"),
     )
     assert r_ctrl_idem.status_code == 422
 
@@ -179,7 +173,7 @@ def test_invalid_payload_fields_return_422(
     response = api_client.post(
         "/v1/invoices",
         json=payload,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": f"bad-{field}-{uuid.uuid4()}"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key=f"bad-{field}-{uuid.uuid4()}"),
     )
     assert response.status_code == 422
 
@@ -189,7 +183,7 @@ def test_happy_path_ingestion_atomic_persistence_and_idempotent_replay(
 ) -> None:
     vendor, _po = _seed_tenant_vendor_and_po(db_session)
     payload = _sample_payload(vendor_id=vendor.id)
-    headers = {"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "idem-happy-001"}
+    headers = make_auth_headers("tenant_api_a", idempotency_key="idem-happy-001")
 
     first = api_client.post("/v1/invoices", json=payload, headers=headers)
     assert first.status_code == 201
@@ -242,13 +236,13 @@ def test_happy_path_ingestion_atomic_persistence_and_idempotent_replay(
 
     # Verify read endpoints return persisted invoice, case, and chronological audit trail
     inv_resp = api_client.get(
-        f"/v1/invoices/{invoice_id}", headers={"X-Tenant-Id": "tenant_api_a"}
+        f"/v1/invoices/{invoice_id}", headers=make_auth_headers("tenant_api_a")
     )
     assert inv_resp.status_code == 200
     assert inv_resp.json()["reconciliation_case"]["id"] == str(case_id)
 
     case_resp = api_client.get(
-        f"/v1/reconciliation-cases/{case_id}", headers={"X-Tenant-Id": "tenant_api_a"}
+        f"/v1/reconciliation-cases/{case_id}", headers=make_auth_headers("tenant_api_a")
     )
     assert case_resp.status_code == 200
     case_detail = case_resp.json()
@@ -293,7 +287,7 @@ def test_idempotency_in_progress_returns_409(
     response = api_client.post(
         "/v1/invoices",
         json=payload,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "idem-in-progress-001"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="idem-in-progress-001"),
     )
     assert response.status_code == 409
     assert response.json()["detail"]["error_code"] == ERROR_CODE_IN_PROGRESS
@@ -308,7 +302,7 @@ def test_duplicate_document_hash_and_business_duplicate_invoice_number(
     r1 = api_client.post(
         "/v1/invoices",
         json=payload_1,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "idem-doc-1"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="idem-doc-1"),
     )
     assert r1.status_code == 201
     original_invoice_id = r1.json()["invoice"]["id"]
@@ -317,7 +311,7 @@ def test_duplicate_document_hash_and_business_duplicate_invoice_number(
     r_same_doc = api_client.post(
         "/v1/invoices",
         json=payload_1,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "idem-doc-2"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="idem-doc-2"),
     )
     assert r_same_doc.status_code == 200
     assert r_same_doc.json()["duplicate_document"] is True
@@ -336,7 +330,7 @@ def test_duplicate_document_hash_and_business_duplicate_invoice_number(
     r_dup_num = api_client.post(
         "/v1/invoices",
         json=payload_dup_num,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "idem-doc-3"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="idem-doc-3"),
     )
     assert r_dup_num.status_code == 201
     dup_data = r_dup_num.json()
@@ -384,7 +378,7 @@ def test_list_filtering_pagination_and_cross_tenant_isolation(
             amount_minor=25_000,
             raw_text="Tenant A exact match",
         ),
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "a-1"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="a-1"),
     )
     assert r_a1.status_code == 201
     a1_invoice_id = r_a1.json()["invoice"]["id"]
@@ -399,7 +393,7 @@ def test_list_filtering_pagination_and_cross_tenant_isolation(
             amount_minor=29_000,
             raw_text="Tenant A amount mismatch",
         ),
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "a-2"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="a-2"),
     )
     assert r_a2.status_code == 201
     assert r_a2.json()["reconciliation_case"]["status"] == "PENDING_APPROVAL"
@@ -415,13 +409,13 @@ def test_list_filtering_pagination_and_cross_tenant_isolation(
             amount_minor=25_000,
             raw_text="Tenant B exact match",
         ),
-        headers={"X-Tenant-Id": "tenant_api_b", "Idempotency-Key": "b-1"},
+        headers=make_auth_headers("tenant_api_b", idempotency_key="b-1"),
     )
     assert r_b1.status_code == 201
 
     # Filter & paginate Tenant A cases
     list_all_a = api_client.get(
-        "/v1/reconciliation-cases?limit=1&offset=0", headers={"X-Tenant-Id": "tenant_api_a"}
+        "/v1/reconciliation-cases?limit=1&offset=0", headers=make_auth_headers("tenant_api_a")
     )
     assert list_all_a.status_code == 200
     assert list_all_a.json()["total"] == 2
@@ -429,7 +423,7 @@ def test_list_filtering_pagination_and_cross_tenant_isolation(
 
     list_pending_a = api_client.get(
         "/v1/reconciliation-cases?status=PENDING_APPROVAL&reason_code=AMOUNT_MISMATCH",
-        headers={"X-Tenant-Id": "tenant_api_a"},
+        headers=make_auth_headers("tenant_api_a"),
     )
     assert list_pending_a.status_code == 200
     assert list_pending_a.json()["total"] == 1
@@ -438,19 +432,19 @@ def test_list_filtering_pagination_and_cross_tenant_isolation(
     # Cross-tenant GET returns 404 (never leaks existence)
     assert (
         api_client.get(
-            f"/v1/invoices/{a1_invoice_id}", headers={"X-Tenant-Id": "tenant_api_b"}
+            f"/v1/invoices/{a1_invoice_id}", headers=make_auth_headers("tenant_api_b")
         ).status_code
         == 404
     )
     assert (
         api_client.get(
-            f"/v1/reconciliation-cases/{a1_case_id}", headers={"X-Tenant-Id": "tenant_api_b"}
+            f"/v1/reconciliation-cases/{a1_case_id}", headers=make_auth_headers("tenant_api_b")
         ).status_code
         == 404
     )
 
     # Tenant B list only sees its own case
-    list_b = api_client.get("/v1/reconciliation-cases", headers={"X-Tenant-Id": "tenant_api_b"})
+    list_b = api_client.get("/v1/reconciliation-cases", headers=make_auth_headers("tenant_api_b"))
     assert list_b.status_code == 200
     assert list_b.json()["total"] == 1
     assert list_b.json()["items"][0]["tenant_id"] == "tenant_api_b"
@@ -473,7 +467,7 @@ def test_document_hash_verification_and_conflict_checks(
     r_bad_hash = api_client.post(
         "/v1/invoices",
         json=bad_hash_payload,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "hash-bad-1"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="hash-bad-1"),
     )
     assert r_bad_hash.status_code == 422
 
@@ -482,7 +476,7 @@ def test_document_hash_verification_and_conflict_checks(
     r_ok = api_client.post(
         "/v1/invoices",
         json=good_hash_payload,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "hash-ok-1"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="hash-ok-1"),
     )
     assert r_ok.status_code == 201
     assert r_ok.json()["invoice"]["document_hash"] == valid_hash
@@ -497,7 +491,7 @@ def test_document_hash_verification_and_conflict_checks(
     r_conflict_amt = api_client.post(
         "/v1/invoices",
         json=conflicting_amount,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "hash-conflict-amt"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="hash-conflict-amt"),
     )
     assert r_conflict_amt.status_code == 409
     assert r_conflict_amt.json()["detail"]["error_code"] == ERROR_CODE_DOCUMENT_HASH_CONFLICT
@@ -512,7 +506,7 @@ def test_document_hash_verification_and_conflict_checks(
     r_conflict_ccy = api_client.post(
         "/v1/invoices",
         json=conflicting_ccy,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "hash-conflict-ccy"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="hash-conflict-ccy"),
     )
     assert r_conflict_ccy.status_code == 409
     assert r_conflict_ccy.json()["detail"]["error_code"] == ERROR_CODE_DOCUMENT_HASH_CONFLICT
@@ -526,7 +520,7 @@ def test_document_hash_verification_and_conflict_checks(
     r_unknown_vendor = api_client.post(
         "/v1/invoices",
         json=unknown_vendor_dup,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "hash-bad-vendor"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="hash-bad-vendor"),
     )
     assert r_unknown_vendor.status_code == 404
 
@@ -540,7 +534,7 @@ def test_vendor_resolution_contract_and_crlf_replay_and_expired_key(
     r_unknown_id = api_client.post(
         "/v1/invoices",
         json=_sample_payload(vendor_id=uuid.uuid4(), raw_text="Unknown vendor id test"),
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "vend-unknown-id"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="vend-unknown-id"),
     )
     assert r_unknown_id.status_code == 404
 
@@ -552,7 +546,7 @@ def test_vendor_resolution_contract_and_crlf_replay_and_expired_key(
             vendor_code="VEND-WRONG",
             raw_text="Mismatched vendor id and code test",
         ),
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "vend-mismatch"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="vend-mismatch"),
     )
     assert r_mismatch.status_code == 422
 
@@ -564,7 +558,7 @@ def test_vendor_resolution_contract_and_crlf_replay_and_expired_key(
             invoice_number="INV-UNKNOWN-CODE",
             raw_text="Unknown vendor code invoice",
         ),
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "vend-unknown-code"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="vend-unknown-code"),
     )
     assert r_unknown_code.status_code == 201
     assert r_unknown_code.json()["invoice"]["vendor_id"] is None
@@ -584,13 +578,13 @@ def test_vendor_resolution_contract_and_crlf_replay_and_expired_key(
     r_lf = api_client.post(
         "/v1/invoices",
         json=lf_payload,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "idem-crlf-1"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="idem-crlf-1"),
     )
     assert r_lf.status_code == 201
     r_crlf = api_client.post(
         "/v1/invoices",
         json=crlf_payload,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "idem-crlf-1"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="idem-crlf-1"),
     )
     assert r_crlf.status_code == 201
     assert r_crlf.headers.get(IDEMPOTENCY_REPLAY_HEADER) == "true"
@@ -618,7 +612,7 @@ def test_vendor_resolution_contract_and_crlf_replay_and_expired_key(
     r_expired = api_client.post(
         "/v1/invoices",
         json=expired_payload,
-        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "idem-expired-1"},
+        headers=make_auth_headers("tenant_api_a", idempotency_key="idem-expired-1"),
     )
     assert r_expired.status_code == 201
     assert r_expired.json()["invoice"]["invoice_number"] == "INV-EXPIRED-1"

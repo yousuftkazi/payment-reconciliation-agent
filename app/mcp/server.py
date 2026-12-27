@@ -21,14 +21,14 @@ from typing import Any
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import AuditEvent, Invoice, PurchaseOrder, ReconciliationCase, Vendor
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, set_tenant_context
 from app.mcp.audit import record_mcp_tool_audit
-from app.mcp.context import require_tenant_id
+from app.mcp.context import get_actor_identity, require_tenant_id
 from app.mcp.schemas import (
     MAX_EXPLANATION_CHARS,
     AuditEventSummary,
@@ -79,13 +79,19 @@ def override_mcp_session_factory(factory: sessionmaker[Session]) -> Iterator[Non
 
 
 @contextmanager
-def _read_only_session() -> Iterator[Session]:
-    """Open a PostgreSQL read-only transaction for strictly SELECT-only queries."""
+def _read_only_session(tenant_id: str) -> Iterator[Session]:
+    """Open a PostgreSQL read-only transaction with transaction-local RLS tenant context."""
     session = get_mcp_session_factory()()
     try:
-        session.execute(text("SET TRANSACTION READ ONLY"))
+        # Store tenant_id before opening the connection with postgresql_readonly=True
+        # so psycopg starts BEGIN READ ONLY and after_begin then switches to recon_app
+        # and sets app.current_tenant_id cleanly before any query runs.
+        set_tenant_context(session, tenant_id)
+        session.connection(execution_options={"postgresql_readonly": True})
         yield session
     finally:
+        if hasattr(session, "info"):
+            session.info.pop("tenant_id", None)
         session.rollback()
         session.close()
 
@@ -101,6 +107,7 @@ def _safe_record_audit(
     entity_id: uuid.UUID | None = None,
 ) -> None:
     """Best-effort audit append that never masks the tool's return value or ToolError."""
+    actor_type, actor_id = get_actor_identity()
     try:
         record_mcp_tool_audit(
             get_mcp_session_factory(),
@@ -111,6 +118,8 @@ def _safe_record_audit(
             latency_ms=latency_ms,
             result_count=result_count,
             entity_id=entity_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
         )
     except Exception:
         logger.warning("Failed to record MCP_TOOL_CALLED audit event for %s", tool_name)
@@ -193,7 +202,7 @@ def lookup_vendor(vendor_code: str) -> VendorLookupResult:
             vendor_code, field_name="vendor_code", max_length=64
         )
         sanitized_args = {"vendor_code": normalized_code}
-        with _read_only_session() as session:
+        with _read_only_session(tenant_id) as session:
             vendor = session.execute(
                 select(Vendor).where(
                     Vendor.tenant_id == tenant_id,
@@ -250,7 +259,7 @@ def lookup_purchase_order(po_number: str) -> PurchaseOrderLookupResult:
     try:
         normalized_po = _validate_identifier(po_number, field_name="po_number", max_length=64)
         sanitized_args = {"po_number": normalized_po}
-        with _read_only_session() as session:
+        with _read_only_session(tenant_id) as session:
             row = session.execute(
                 select(PurchaseOrder, Vendor.vendor_code)
                 .join(
@@ -338,7 +347,7 @@ def find_duplicate_invoices(
             "invoice_number": normalized_invoice_number,
             "exclude_invoice_id": str(exclude_uuid) if exclude_uuid is not None else None,
         }
-        with _read_only_session() as session:
+        with _read_only_session(tenant_id) as session:
             vendor_id = session.execute(
                 select(Vendor.id).where(
                     Vendor.tenant_id == tenant_id,
@@ -435,7 +444,7 @@ def get_reconciliation_case(case_id: str) -> ReconciliationCaseLookupResult:
     try:
         case_uuid = _validate_uuid(case_id, field_name="case_id")
         sanitized_args = {"case_id": str(case_uuid)}
-        with _read_only_session() as session:
+        with _read_only_session(tenant_id) as session:
             case = session.execute(
                 select(ReconciliationCase).where(
                     ReconciliationCase.tenant_id == tenant_id,

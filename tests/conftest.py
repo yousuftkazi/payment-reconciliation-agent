@@ -12,9 +12,26 @@ from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
+from tests.auth_helpers import TEST_JWT_SECRET
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _configure_test_jwt_secret() -> Generator[None, None, None]:
+    """Configure a synthetic JWT_SECRET_KEY for tests (never uses production secrets)."""
+    previous = os.environ.get("JWT_SECRET_KEY")
+    os.environ["JWT_SECRET_KEY"] = TEST_JWT_SECRET
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("JWT_SECRET_KEY", None)
+        else:
+            os.environ["JWT_SECRET_KEY"] = previous
+        get_settings.cache_clear()
 
 
 def get_test_database_url() -> str:

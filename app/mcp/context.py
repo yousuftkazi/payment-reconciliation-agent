@@ -13,7 +13,11 @@ from contextvars import ContextVar
 from mcp.server.mcpserver.exceptions import ToolError
 
 current_tenant_id: ContextVar[str | None] = ContextVar("mcp_current_tenant_id", default=None)
+current_actor_identity: ContextVar[tuple[str, str] | None] = ContextVar(
+    "mcp_current_actor_identity", default=None
+)
 
+_DEFAULT_ACTOR_IDENTITY = ("MCP_CLIENT", "mcp_read_only_server")
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 
@@ -47,3 +51,8 @@ def bind_tenant_context(tenant_id: str) -> Iterator[str]:
         yield normalized
     finally:
         current_tenant_id.reset(token)
+
+
+def get_actor_identity() -> tuple[str, str]:
+    """Return the bound (actor_type, actor_id) or the default MCP_CLIENT identity."""
+    return current_actor_identity.get() or _DEFAULT_ACTOR_IDENTITY

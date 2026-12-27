@@ -6,6 +6,9 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.core.currency import validate_currency_code
 
+_ALLOWED_JWT_ALGORITHMS = frozenset({"HS256", "HS384", "HS512"})
+_MIN_JWT_SECRET_LENGTH = 32
+
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables and optional .env file."""
@@ -34,6 +37,42 @@ class Settings(BaseSettings):
     mcp_allowed_hosts: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["127.0.0.1:*", "localhost:*", "[::1]:*"]
     )
+
+    jwt_secret_key: SecretStr | None = None
+    jwt_algorithm: str = "HS256"
+    jwt_issuer: str = "payment-reconciliation-agent"
+    jwt_audience: str = "payment-reconciliation-api"
+    max_invoice_text_chars: int = Field(default=32_000, gt=0)
+
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def _validate_jwt_secret_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value().strip()
+        if len(raw) < _MIN_JWT_SECRET_LENGTH:
+            raise ValueError(
+                f"JWT_SECRET_KEY must be at least {_MIN_JWT_SECRET_LENGTH} characters."
+            )
+        return SecretStr(raw)
+
+    @field_validator("jwt_algorithm")
+    @classmethod
+    def _validate_jwt_algorithm(cls, value: str) -> str:
+        normalized = value.strip().upper()
+        if normalized not in _ALLOWED_JWT_ALGORITHMS:
+            raise ValueError(
+                f"JWT_ALGORITHM must be one of {sorted(_ALLOWED_JWT_ALGORITHMS)}."
+            )
+        return normalized
+
+    @field_validator("jwt_issuer", "jwt_audience")
+    @classmethod
+    def _validate_jwt_claims(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("JWT issuer and audience must not be blank.")
+        return stripped
 
     @field_validator("mcp_allowed_hosts", mode="before")
     @classmethod

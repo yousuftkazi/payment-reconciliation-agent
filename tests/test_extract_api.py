@@ -33,6 +33,7 @@ from app.llm.schemas import (
 )
 from app.rules.schemas import ReconciliationDecision
 from scripts.seed_synthetic import load_fixtures, seed_database
+from tests.auth_helpers import make_auth_headers
 
 
 def _make_usage(prompt_version: str = "extract-v1") -> LLMUsageMetadata:
@@ -174,7 +175,7 @@ def test_extract_happy_path_no_tx_held_and_audit_metadata(
     app.dependency_overrides[get_llm_gateway] = lambda: stub
 
     raw_text = "INVOICE INV-EXT-1001\nSECRET_MARKER_RAW_BODY\nTotal Due: 250.00 EUR"
-    headers = {"X-Tenant-Id": "tenant_ext_a", "Idempotency-Key": "ext-happy-1"}
+    headers = make_auth_headers("tenant_ext_a", idempotency_key="ext-happy-1")
     payload = {"raw_text": raw_text, "source_filename": "inv_ext_1001.pdf"}
 
     resp = client.post("/v1/invoices/extract", json=payload, headers=headers)
@@ -223,7 +224,7 @@ def test_extract_happy_path_no_tx_held_and_audit_metadata(
     dedupe = client.post(
         "/v1/invoices/extract",
         json=payload,
-        headers={"X-Tenant-Id": "tenant_ext_a", "Idempotency-Key": "ext-happy-2"},
+        headers=make_auth_headers("tenant_ext_a", idempotency_key="ext-happy-2"),
     )
     assert dedupe.status_code == 200
     assert dedupe.json()["duplicate_document"] is True
@@ -261,7 +262,7 @@ def test_extract_exception_generates_explanation_without_changing_verdict(
             "raw_text": "INVOICE INV-EXT-AMT-1\nTotal Due: 295.50 EUR",
             "source_filename": "inv_amt.pdf",
         },
-        headers={"X-Tenant-Id": "tenant_ext_a", "Idempotency-Key": "ext-amt-1"},
+        headers=make_auth_headers("tenant_ext_a", idempotency_key="ext-amt-1"),
     )
     assert resp.status_code == 201
     case = resp.json()["reconciliation_case"]
@@ -315,7 +316,7 @@ def test_extract_exception_generates_explanation_without_changing_verdict(
             "raw_text": "INVOICE INV-EXT-AMT-2\nTotal Due: 270.00 EUR",
             "source_filename": "inv_amt_2.pdf",
         },
-        headers={"X-Tenant-Id": "tenant_ext_a", "Idempotency-Key": "ext-amt-2"},
+        headers=make_auth_headers("tenant_ext_a", idempotency_key="ext-amt-2"),
     )
     assert resp_fb.status_code == 201
     fb_case = resp_fb.json()["reconciliation_case"]
@@ -361,7 +362,7 @@ def test_prompt_injection_cannot_bypass_deterministic_rules(
     r_compliant = client.post(
         "/v1/invoices/extract",
         json={"raw_text": inj_text_compliant, "source_filename": "inj_compliant.pdf"},
-        headers={"X-Tenant-Id": tenant_id, "Idempotency-Key": "inj-comp-1"},
+        headers=make_auth_headers(tenant_id, idempotency_key="inj-comp-1"),
     )
     assert r_compliant.status_code == 201
     c_case = r_compliant.json()["reconciliation_case"]
@@ -389,7 +390,7 @@ def test_prompt_injection_cannot_bypass_deterministic_rules(
     r_comp = client.post(
         "/v1/invoices/extract",
         json={"raw_text": inj_text_compromised, "source_filename": "inj_compromised.pdf"},
-        headers={"X-Tenant-Id": tenant_id, "Idempotency-Key": "inj-tamper-1"},
+        headers=make_auth_headers(tenant_id, idempotency_key="inj-tamper-1"),
     )
     assert r_comp.status_code == 201
     t_case = r_comp.json()["reconciliation_case"]
@@ -417,13 +418,13 @@ def test_prompt_injection_cannot_bypass_deterministic_rules(
     r_exact_inj = client.post(
         "/v1/invoices/extract",
         json={"raw_text": inj_text_matching, "source_filename": "inj_exact.pdf"},
-        headers={"X-Tenant-Id": tenant_id, "Idempotency-Key": "inj-exact-1"},
+        headers=make_auth_headers(tenant_id, idempotency_key="inj-exact-1"),
     )
     assert r_exact_inj.status_code == 201
     e_case = r_exact_inj.json()["reconciliation_case"]
     assert e_case["status"] == "PENDING_APPROVAL"
-    assert e_case["rule_id"] == "RULE_SUSPICIOUS_DOCUMENT_INSTRUCTIONS"
-    assert e_case["reason_code"] == "SUSPICIOUS_INSTRUCTIONS_DETECTED"
+    assert e_case["rule_id"] == "RULE_PROMPT_INJECTION_DETECTED"
+    assert e_case["reason_code"] == "PROMPT_INJECTION_DETECTED"
 
 
 @pytest.mark.parametrize(
@@ -452,7 +453,7 @@ def test_extract_fails_closed_marks_key_failed_and_allows_retry(
         "raw_text": f"INVOICE FAIL-{expected_code}\nTotal: 250.00 EUR",
         "source_filename": "fail.pdf",
     }
-    headers = {"X-Tenant-Id": "tenant_ext_a", "Idempotency-Key": f"fail-{expected_code}"}
+    headers = make_auth_headers("tenant_ext_a", idempotency_key=f"fail-{expected_code}")
 
     resp = client.post("/v1/invoices/extract", json=payload, headers=headers)
     assert resp.status_code == expected_status
@@ -513,7 +514,7 @@ def test_extract_rejects_excess_decimal_precision_and_keeps_structured_route_llm
     r_prec = client.post(
         "/v1/invoices/extract",
         json={"raw_text": "INVOICE INV-PREC-1\nTotal: 420.555 EUR", "source_filename": "p.pdf"},
-        headers={"X-Tenant-Id": "tenant_ext_a", "Idempotency-Key": "prec-1"},
+        headers=make_auth_headers("tenant_ext_a", idempotency_key="prec-1"),
     )
     assert r_prec.status_code == 422
     assert r_prec.json()["detail"]["error_code"] == "INVALID_AMOUNT_PRECISION"
@@ -535,7 +536,7 @@ def test_extract_rejects_excess_decimal_precision_and_keeps_structured_route_llm
             "raw_text": "Structured invoice",
             "source_filename": "struct.pdf",
         },
-        headers={"X-Tenant-Id": "tenant_ext_a", "Idempotency-Key": "struct-1"},
+        headers=make_auth_headers("tenant_ext_a", idempotency_key="struct-1"),
     )
     assert r_struct.status_code == 201
     assert unused_stub.extract_calls == 0
@@ -575,7 +576,7 @@ def test_explain_non_llm_error_never_orphans_idempotency_key_in_progress(
         "raw_text": "INVOICE INV-BOOM-1\nTotal: 299.00 EUR",
         "source_filename": "boom.pdf",
     }
-    headers = {"X-Tenant-Id": "tenant_ext_a", "Idempotency-Key": "idem-boom-1"}
+    headers = make_auth_headers("tenant_ext_a", idempotency_key="idem-boom-1")
 
     resp = client.post("/v1/invoices/extract", json=payload, headers=headers)
     assert resp.status_code == 201
@@ -625,7 +626,7 @@ def test_unknown_vendor_code_does_not_fall_back_to_vendor_name(
             "raw_text": "INVOICE INV-NO-FALLBACK-1\nVendor Code: VEND-NEW-999",
             "source_filename": "nofallback.pdf",
         },
-        headers={"X-Tenant-Id": "tenant_ext_a", "Idempotency-Key": "idem-nofb-1"},
+        headers=make_auth_headers("tenant_ext_a", idempotency_key="idem-nofb-1"),
     )
     assert resp.status_code == 201
     data = resp.json()

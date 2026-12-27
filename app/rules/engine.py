@@ -293,14 +293,14 @@ def evaluate_reconciliation(
                 )
             )
 
-    # 7b. Suspicious document instructions (prompt-injection guardrail)
+    # 7b. Prompt-injection / suspicious document instructions guardrail
     if context.suspicious_instructions_detected:
         findings.append(
             RuleFinding(
-                rule_id=RuleId.RULE_SUSPICIOUS_DOCUMENT_INSTRUCTIONS,
-                reason_code=ReasonCode.SUSPICIOUS_INSTRUCTIONS_DETECTED,
+                rule_id=RuleId.RULE_PROMPT_INJECTION_DETECTED,
+                reason_code=ReasonCode.PROMPT_INJECTION_DETECTED,
                 explanation=(
-                    "Document contains suspicious override or prompt-injection "
+                    "Document contains prompt-injection or suspicious override "
                     "instructions and requires manual approval."
                 ),
             )

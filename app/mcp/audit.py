@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import AuditEvent
+from app.db.session import set_tenant_context
 
 
 def record_mcp_tool_audit(
@@ -20,6 +21,8 @@ def record_mcp_tool_audit(
     latency_ms: int,
     result_count: int | None = None,
     entity_id: uuid.UUID | None = None,
+    actor_type: str = "MCP_CLIENT",
+    actor_id: str = "mcp_read_only_server",
 ) -> None:
     """Append an MCP_TOOL_CALLED audit event in a short dedicated transaction.
 
@@ -35,13 +38,14 @@ def record_mcp_tool_audit(
 
     session = session_factory()
     try:
+        set_tenant_context(session, tenant_id)
         event = AuditEvent(
             tenant_id=tenant_id,
             entity_type="mcp_tool",
             entity_id=resolved_entity_id,
             event_type="MCP_TOOL_CALLED",
-            actor_type="MCP_CLIENT",
-            actor_id="mcp_read_only_server",
+            actor_type=actor_type,
+            actor_id=actor_id,
             document_hash=None,
             payload={
                 "tool_name": tool_name,
@@ -58,4 +62,5 @@ def record_mcp_tool_audit(
         session.rollback()
         raise
     finally:
+        session.info.pop("tenant_id", None)
         session.close()
