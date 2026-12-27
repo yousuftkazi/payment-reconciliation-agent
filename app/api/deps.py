@@ -3,6 +3,9 @@ from typing import Annotated
 
 from fastapi import Header, HTTPException
 
+from app.core.config import get_settings
+from app.llm.gateway import LLMGateway, create_llm_gateway
+
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 
@@ -19,9 +22,7 @@ def get_tenant_id(
     if not _TENANT_ID_RE.match(normalized):
         raise HTTPException(
             status_code=422,
-            detail=(
-                "X-Tenant-Id header must be 1-64 characters matching [A-Za-z0-9._:-]."
-            ),
+            detail="X-Tenant-Id header must be 1-64 characters matching [A-Za-z0-9._:-].",
         )
     return normalized
 
@@ -44,3 +45,8 @@ def get_idempotency_key(
             ),
         )
     return normalized
+
+
+def get_llm_gateway() -> LLMGateway:
+    """Provide the configured model-agnostic LLM gateway (overridable in tests)."""
+    return create_llm_gateway(get_settings())

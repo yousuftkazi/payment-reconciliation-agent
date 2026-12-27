@@ -3,20 +3,22 @@ from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_idempotency_key, get_tenant_id
+from app.api.deps import get_idempotency_key, get_llm_gateway, get_tenant_id
 from app.api.idempotency import (
     IDEMPOTENCY_REPLAY_HEADER,
     IdempotencyConflictError,
     claim_idempotency_key,
     complete_idempotency_key,
     compute_request_fingerprint,
+    mark_idempotency_failed,
 )
 from app.api.schemas import (
     InvoiceDetailResponse,
+    InvoiceExtractRequest,
     InvoiceIngestRequest,
     InvoiceIngestResponse,
     InvoiceSummaryResponse,
@@ -24,15 +26,29 @@ from app.api.schemas import (
     compute_document_hash,
 )
 from app.core.config import get_settings
+from app.db.enums import ReconciliationStatus
 from app.db.models import AuditEvent, Invoice, ReconciliationCase, Vendor
 from app.db.session import get_db
+from app.llm.gateway import LLMGateway
+from app.llm.parser import ExtractionParseError, parse_extracted_invoice
+from app.llm.schemas import (
+    ExplanationInvoiceContext,
+    LLMError,
+    LLMProviderError,
+    LLMTimeoutError,
+    LLMValidationError,
+)
 from app.rules.service import reconcile_invoice
 
 router = APIRouter(prefix="/v1/invoices", tags=["invoices"])
 
 _INGEST_ENDPOINT: Final[str] = "POST /v1/invoices"
+_EXTRACT_ENDPOINT: Final[str] = "POST /v1/invoices/extract"
 _AUDIT_EVENT_INVOICE_RECEIVED: Final[str] = "INVOICE_RECEIVED"
+_AUDIT_EVENT_LLM_EXTRACTION: Final[str] = "LLM_EXTRACTION_COMPLETED"
+_AUDIT_EVENT_LLM_EXPLANATION: Final[str] = "LLM_EXPLANATION_GENERATED"
 _AUDIT_ACTOR_TYPE_SYSTEM: Final[str] = "SYSTEM"
+_AUDIT_ACTOR_TYPE_LLM: Final[str] = "LLM"
 _AUDIT_ACTOR_ID_INGESTION: Final[str] = "ingestion_api"
 ERROR_CODE_DOCUMENT_HASH_CONFLICT: Final[str] = "DOCUMENT_HASH_CONFLICT"
 
@@ -323,6 +339,366 @@ def ingest_invoice(
     except HTTPException:
         db.rollback()
         raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _resolve_extracted_vendor_id(
+    db: Session,
+    tenant_id: str,
+    *,
+    vendor_code: str | None,
+    vendor_name: str | None,
+) -> uuid.UUID | None:
+    if vendor_code:
+        vendor = db.scalar(
+            select(Vendor).where(
+                Vendor.tenant_id == tenant_id,
+                Vendor.vendor_code == vendor_code,
+            )
+        )
+        if vendor is not None:
+            return vendor.id
+
+    if vendor_name:
+        matches = db.scalars(
+            select(Vendor).where(
+                Vendor.tenant_id == tenant_id,
+                func.lower(func.btrim(Vendor.name)) == vendor_name.strip().lower(),
+            )
+        ).all()
+        if len(matches) == 1:
+            return matches[0].id
+
+    return None
+
+
+@router.post(
+    "/extract",
+    response_model=InvoiceIngestResponse,
+    status_code=201,
+    responses={
+        200: {"model": InvoiceIngestResponse},
+        409: {"description": "Idempotency conflict"},
+        502: {"description": "LLM provider error or timeout"},
+    },
+)
+def extract_and_ingest_invoice(
+    payload: InvoiceExtractRequest,
+    db: Annotated[Session, Depends(get_db)],
+    tenant_id: Annotated[str, Depends(get_tenant_id)],
+    idempotency_key: Annotated[str, Depends(get_idempotency_key)],
+    gateway: Annotated[LLMGateway, Depends(get_llm_gateway)],
+) -> JSONResponse:
+    """Extract fields from untrusted raw invoice text, persist, and reconcile.
+
+    No PostgreSQL transaction or row lock is held during external LLM network
+    calls: Tx #1 commits the IN_PROGRESS idempotency claim, extraction executes
+    outside any transaction, Tx #2 commits the invoice/verdict/audits, optional
+    explanation executes outside any transaction, and Tx #3 commits the
+    explanation and COMPLETED idempotency record.
+    """
+    settings = get_settings()
+    doc_hash = compute_document_hash(payload.raw_text)
+    fingerprint = compute_request_fingerprint(payload.model_dump(mode="json"))
+
+    # Tx #1: claim idempotency key and fast-deduplicate by document_hash
+    try:
+        claim = claim_idempotency_key(
+            db,
+            tenant_id=tenant_id,
+            endpoint=_EXTRACT_ENDPOINT,
+            idempotency_key=idempotency_key,
+            request_fingerprint=fingerprint,
+            ttl_hours=settings.idempotency_ttl_hours,
+        )
+    except IdempotencyConflictError as exc:
+        db.rollback()
+        return JSONResponse(
+            status_code=409,
+            content={"detail": {"error_code": exc.error_code, "message": exc.message}},
+        )
+
+    if claim.action == "REPLAY":
+        db.rollback()
+        if claim.status_code is None or claim.response_body is None:
+            raise RuntimeError("Idempotency replay returned incomplete response data.")
+        return JSONResponse(
+            status_code=claim.status_code,
+            content=claim.response_body,
+            headers={IDEMPOTENCY_REPLAY_HEADER: "true"},
+        )
+
+    if claim.record_id is None:
+        raise RuntimeError("Idempotency claim succeeded without record_id.")
+    claim_record_id = claim.record_id
+
+    existing = db.scalar(
+        select(Invoice).where(
+            Invoice.tenant_id == tenant_id,
+            Invoice.document_hash == doc_hash,
+        )
+    )
+    if existing is not None:
+        case = db.scalar(
+            select(ReconciliationCase).where(
+                ReconciliationCase.tenant_id == tenant_id,
+                ReconciliationCase.invoice_id == existing.id,
+            )
+        )
+        if case is None:
+            reconcile_invoice(db, tenant_id, existing.id, commit=False)
+            case = db.scalar(
+                select(ReconciliationCase).where(
+                    ReconciliationCase.tenant_id == tenant_id,
+                    ReconciliationCase.invoice_id == existing.id,
+                )
+            )
+        if case is None:
+            raise RuntimeError(f"Reconciliation case missing for invoice {existing.id}.")
+
+        body = _build_ingest_response(existing, case, duplicate_document=True)
+        complete_idempotency_key(db, claim_record_id, status_code=200, response_body=body)
+        db.commit()
+        return JSONResponse(status_code=200, content=body)
+
+    # Commit IN_PROGRESS claim so zero DB transactions/locks remain open during LLM I/O.
+    db.commit()
+
+    # External LLM extraction + deterministic Decimal parsing (NO DB transaction open)
+    try:
+        extraction = gateway.extract_invoice(payload.raw_text)
+        parsed = parse_extracted_invoice(extraction.extracted)
+    except LLMTimeoutError as exc:
+        mark_idempotency_failed(db, claim_record_id)
+        db.commit()
+        return JSONResponse(
+            status_code=502,
+            content={"detail": {"error_code": "LLM_TIMEOUT", "message": str(exc)}},
+        )
+    except LLMProviderError as exc:
+        mark_idempotency_failed(db, claim_record_id)
+        db.commit()
+        return JSONResponse(
+            status_code=502,
+            content={"detail": {"error_code": "LLM_PROVIDER_ERROR", "message": str(exc)}},
+        )
+    except LLMValidationError as exc:
+        mark_idempotency_failed(db, claim_record_id)
+        db.commit()
+        return JSONResponse(
+            status_code=422,
+            content={"detail": {"error_code": "LLM_INVALID_OUTPUT", "message": str(exc)}},
+        )
+    except ExtractionParseError as exc:
+        mark_idempotency_failed(db, claim_record_id)
+        db.commit()
+        return JSONResponse(
+            status_code=422,
+            content={"detail": {"error_code": exc.error_code, "message": exc.message}},
+        )
+
+    # Tx #2: persist invoice, audit events, and deterministic reconciliation verdict
+    try:
+        resolved_vendor_id = _resolve_extracted_vendor_id(
+            db,
+            tenant_id,
+            vendor_code=parsed.vendor_code,
+            vendor_name=parsed.vendor_name,
+        )
+
+        invoice = Invoice(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            vendor_id=resolved_vendor_id,
+            invoice_number=parsed.invoice_number,
+            po_number_ref=parsed.po_number_ref,
+            amount_minor=parsed.amount_minor,
+            currency=parsed.currency,
+            extracted_iban=parsed.extracted_iban,
+            document_hash=doc_hash,
+            raw_text=payload.raw_text,
+            source_filename=payload.source_filename,
+        )
+        try:
+            with db.begin_nested():
+                db.add(invoice)
+                db.flush()
+        except IntegrityError:
+            concurrent_existing = db.scalar(
+                select(Invoice).where(
+                    Invoice.tenant_id == tenant_id,
+                    Invoice.document_hash == doc_hash,
+                )
+            )
+            if concurrent_existing is None:
+                raise
+            case = db.scalar(
+                select(ReconciliationCase).where(
+                    ReconciliationCase.tenant_id == tenant_id,
+                    ReconciliationCase.invoice_id == concurrent_existing.id,
+                )
+            )
+            if case is None:
+                reconcile_invoice(db, tenant_id, concurrent_existing.id, commit=False)
+                case = db.scalar(
+                    select(ReconciliationCase).where(
+                        ReconciliationCase.tenant_id == tenant_id,
+                        ReconciliationCase.invoice_id == concurrent_existing.id,
+                    )
+                )
+            if case is None:
+                raise RuntimeError(
+                    f"Reconciliation case missing for invoice {concurrent_existing.id}."
+                ) from None
+            body = _build_ingest_response(concurrent_existing, case, duplicate_document=True)
+            complete_idempotency_key(db, claim_record_id, status_code=200, response_body=body)
+            db.commit()
+            return JSONResponse(status_code=200, content=body)
+
+        usage = extraction.usage
+        db.add(
+            AuditEvent(
+                tenant_id=tenant_id,
+                entity_type="invoice",
+                entity_id=invoice.id,
+                event_type=_AUDIT_EVENT_INVOICE_RECEIVED,
+                actor_type=_AUDIT_ACTOR_TYPE_SYSTEM,
+                actor_id=_AUDIT_ACTOR_ID_INGESTION,
+                document_hash=invoice.document_hash,
+                payload={
+                    "invoice_number": invoice.invoice_number,
+                    "source_filename": invoice.source_filename,
+                    "amount_minor": invoice.amount_minor,
+                    "currency": invoice.currency,
+                    "vendor_id": str(invoice.vendor_id) if invoice.vendor_id else None,
+                    "po_number_ref": invoice.po_number_ref,
+                },
+            )
+        )
+        db.add(
+            AuditEvent(
+                tenant_id=tenant_id,
+                entity_type="invoice",
+                entity_id=invoice.id,
+                event_type=_AUDIT_EVENT_LLM_EXTRACTION,
+                actor_type=_AUDIT_ACTOR_TYPE_LLM,
+                actor_id=f"{usage.provider}:{usage.model}",
+                document_hash=invoice.document_hash,
+                payload={
+                    **usage.model_dump(mode="json"),
+                    "document_category": extraction.extracted.document_category,
+                    "suspicious_instructions_detected": (
+                        extraction.extracted.suspicious_instructions_detected
+                    ),
+                    "extracted_invoice_number": parsed.invoice_number,
+                    "extracted_amount_minor": parsed.amount_minor,
+                    "extracted_currency": parsed.currency,
+                },
+            )
+        )
+        db.flush()
+
+        # Deterministic verdict computed inside the same tx (no caller threshold overrides).
+        decision = reconcile_invoice(db, tenant_id, invoice.id, commit=False)
+
+        case = db.scalar(
+            select(ReconciliationCase).where(
+                ReconciliationCase.tenant_id == tenant_id,
+                ReconciliationCase.invoice_id == invoice.id,
+            )
+        )
+        if case is None:
+            raise RuntimeError(f"Reconciliation case missing for invoice {invoice.id}.")
+
+        needs_explanation = (
+            case.status == ReconciliationStatus.PENDING_APPROVAL
+            and settings.llm_explanation_enabled
+        )
+        if not needs_explanation:
+            body = _build_ingest_response(invoice, case, duplicate_document=False)
+            complete_idempotency_key(db, claim_record_id, status_code=201, response_body=body)
+            db.commit()
+            return JSONResponse(status_code=201, content=body)
+
+        case_id = case.id
+        invoice_id = invoice.id
+        explanation_ctx = ExplanationInvoiceContext(
+            invoice_number=invoice.invoice_number,
+            po_number_ref=invoice.po_number_ref,
+            amount_minor=invoice.amount_minor,
+            currency=invoice.currency,
+            source_filename=invoice.source_filename,
+        )
+        # Commit Tx #2 so NO DB transaction/locks are held during explanation LLM I/O.
+        db.commit()
+    except Exception:
+        db.rollback()
+        try:
+            mark_idempotency_failed(db, claim_record_id)
+            db.commit()
+        except Exception:
+            db.rollback()
+        raise
+
+    # Optional external LLM explanation (NO DB transaction open; best-effort)
+    explanation_result = None
+    try:
+        explanation_result = gateway.explain_reconciliation(explanation_ctx, decision)
+    except LLMError:
+        explanation_result = None
+
+    # Tx #3: persist optional explanation + audit event + COMPLETED idempotency record
+    try:
+        locked_case = db.scalar(
+            select(ReconciliationCase)
+            .where(
+                ReconciliationCase.tenant_id == tenant_id,
+                ReconciliationCase.id == case_id,
+            )
+            .with_for_update()
+        )
+        persisted_invoice = db.scalar(
+            select(Invoice).where(
+                Invoice.tenant_id == tenant_id,
+                Invoice.id == invoice_id,
+            )
+        )
+        if locked_case is None or persisted_invoice is None:
+            raise RuntimeError("Persisted invoice or reconciliation case vanished.")
+
+        if (
+            explanation_result is not None
+            and locked_case.status == ReconciliationStatus.PENDING_APPROVAL
+        ):
+            # Update ONLY explanation; preserve all deterministic verdict fields.
+            locked_case.explanation = explanation_result.explanation.summary
+            exp_usage = explanation_result.usage
+            db.add(
+                AuditEvent(
+                    tenant_id=tenant_id,
+                    entity_type="reconciliation_case",
+                    entity_id=locked_case.id,
+                    event_type=_AUDIT_EVENT_LLM_EXPLANATION,
+                    actor_type=_AUDIT_ACTOR_TYPE_LLM,
+                    actor_id=f"{exp_usage.provider}:{exp_usage.model}",
+                    document_hash=doc_hash,
+                    payload={
+                        **exp_usage.model_dump(mode="json"),
+                        "summary": explanation_result.explanation.summary,
+                        "recommended_reviewer_checks": (
+                            explanation_result.explanation.recommended_reviewer_checks
+                        ),
+                    },
+                )
+            )
+            db.flush()
+
+        body = _build_ingest_response(persisted_invoice, locked_case, duplicate_document=False)
+        complete_idempotency_key(db, claim_record_id, status_code=201, response_body=body)
+        db.commit()
+        return JSONResponse(status_code=201, content=body)
     except Exception:
         db.rollback()
         raise

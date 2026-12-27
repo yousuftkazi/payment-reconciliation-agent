@@ -151,3 +151,17 @@ def complete_idempotency_key(
     record.response_status_code = status_code
     record.response_body = response_body
     session.flush()
+
+
+def mark_idempotency_failed(
+    session: Session,
+    record_id: uuid.UUID,
+) -> None:
+    """Mark an already-claimed idempotency record FAILED so callers can safely retry."""
+    record = session.get(IdempotencyKey, record_id)
+    if record is None:
+        raise RuntimeError(f"Idempotency key record {record_id} vanished before failure update.")
+    record.status = IdempotencyStatus.FAILED
+    record.response_status_code = None
+    record.response_body = None
+    session.flush()

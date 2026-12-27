@@ -77,6 +77,12 @@ def test_default_settings_independent_of_env(monkeypatch: pytest.MonkeyPatch) ->
         "DB_CONNECT_TIMEOUT_SECONDS",
         "DEFAULT_TENANT_ID",
         "TEST_DATABASE_URL",
+        "LLM_PROVIDER",
+        "LLM_MODEL",
+        "GEMINI_API_KEY",
+        "LLM_TIMEOUT_MS",
+        "LLM_MAX_RETRIES",
+        "LLM_EXPLANATION_ENABLED",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -85,6 +91,12 @@ def test_default_settings_independent_of_env(monkeypatch: pytest.MonkeyPatch) ->
     assert settings.approval_threshold_currency == "EUR"
     assert settings.db_connect_timeout_seconds == 3
     assert settings.test_database_url is None
+    assert settings.llm_provider == "gemini"
+    assert settings.llm_model == "gemini-helium"
+    assert settings.gemini_api_key is None
+    assert settings.llm_timeout_ms == 30_000
+    assert settings.llm_max_retries == 3
+    assert settings.llm_explanation_enabled is True
 
     monkeypatch.setenv("APPROVAL_THRESHOLD_MINOR", "75000")
     monkeypatch.setenv("APPROVAL_THRESHOLD_CURRENCY", "USD")
