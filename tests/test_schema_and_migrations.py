@@ -151,6 +151,7 @@ def test_alembic_upgrade_head_creates_all_tables_and_constraints(
     assert {
         "ck_idempotency_keys_request_fingerprint_sha256_len",
         "ck_idempotency_keys_response_status_code_http",
+        "ck_idempotency_keys_completed_has_response",
     } <= idem_checks
 
 

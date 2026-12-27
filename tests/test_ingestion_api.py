@@ -15,6 +15,8 @@ from app.api.idempotency import (
     compute_request_fingerprint,
 )
 from app.api.main import app
+from app.api.routes.invoices import ERROR_CODE_DOCUMENT_HASH_CONFLICT
+from app.api.schemas import compute_document_hash
 from app.db.enums import IdempotencyStatus
 from app.db.models import (
     AuditEvent,
@@ -138,6 +140,20 @@ def test_missing_or_blank_required_headers_rejected(api_client: TestClient) -> N
         headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "   "},
     )
     assert r_blank_idem.status_code == 422
+
+    r_bad_tenant_chars = api_client.post(
+        "/v1/invoices",
+        json=payload,
+        headers={"X-Tenant-Id": "tenant with spaces!", "Idempotency-Key": "key-2"},
+    )
+    assert r_bad_tenant_chars.status_code == 422
+
+    r_ctrl_idem = api_client.post(
+        "/v1/invoices",
+        json=payload,
+        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "key\x00bad"},
+    )
+    assert r_ctrl_idem.status_code == 422
 
 
 @pytest.mark.parametrize(
@@ -437,3 +453,171 @@ def test_list_filtering_pagination_and_cross_tenant_isolation(
     assert list_b.status_code == 200
     assert list_b.json()["total"] == 1
     assert list_b.json()["items"][0]["tenant_id"] == "tenant_api_b"
+
+
+def test_document_hash_verification_and_conflict_checks(
+    api_client: TestClient, db_session: Session
+) -> None:
+    vendor, _po = _seed_tenant_vendor_and_po(db_session)
+    raw_text = "INVOICE INV-HASH-1\nTotal Due: 250.00 EUR"
+    valid_hash = compute_document_hash(raw_text)
+
+    # B-1: mismatched caller-supplied document_hash rejected with 422
+    bad_hash_payload = _sample_payload(
+        vendor_id=vendor.id,
+        invoice_number="INV-HASH-1",
+        raw_text=raw_text,
+    )
+    bad_hash_payload["document_hash"] = "0" * 64
+    r_bad_hash = api_client.post(
+        "/v1/invoices",
+        json=bad_hash_payload,
+        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "hash-bad-1"},
+    )
+    assert r_bad_hash.status_code == 422
+
+    # Valid matching caller-supplied document_hash succeeds
+    good_hash_payload = {**bad_hash_payload, "document_hash": valid_hash}
+    r_ok = api_client.post(
+        "/v1/invoices",
+        json=good_hash_payload,
+        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "hash-ok-1"},
+    )
+    assert r_ok.status_code == 201
+    assert r_ok.json()["invoice"]["document_hash"] == valid_hash
+
+    # I-1: same document_hash with contradicting amount_minor returns 409 Conflict
+    conflicting_amount = _sample_payload(
+        vendor_id=vendor.id,
+        invoice_number="INV-HASH-1",
+        amount_minor=99_999,
+        raw_text=raw_text,
+    )
+    r_conflict_amt = api_client.post(
+        "/v1/invoices",
+        json=conflicting_amount,
+        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "hash-conflict-amt"},
+    )
+    assert r_conflict_amt.status_code == 409
+    assert r_conflict_amt.json()["detail"]["error_code"] == ERROR_CODE_DOCUMENT_HASH_CONFLICT
+
+    # I-1: same document_hash with contradicting currency returns 409 Conflict
+    conflicting_ccy = _sample_payload(
+        vendor_id=vendor.id,
+        invoice_number="INV-HASH-1",
+        currency="USD",
+        raw_text=raw_text,
+    )
+    r_conflict_ccy = api_client.post(
+        "/v1/invoices",
+        json=conflicting_ccy,
+        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "hash-conflict-ccy"},
+    )
+    assert r_conflict_ccy.status_code == 409
+    assert r_conflict_ccy.json()["detail"]["error_code"] == ERROR_CODE_DOCUMENT_HASH_CONFLICT
+
+    # I-1: same document_hash with unknown vendor_id fails with 404 (not silent 200)
+    unknown_vendor_dup = _sample_payload(
+        vendor_id=uuid.uuid4(),
+        invoice_number="INV-HASH-1",
+        raw_text=raw_text,
+    )
+    r_unknown_vendor = api_client.post(
+        "/v1/invoices",
+        json=unknown_vendor_dup,
+        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "hash-bad-vendor"},
+    )
+    assert r_unknown_vendor.status_code == 404
+
+
+def test_vendor_resolution_contract_and_crlf_replay_and_expired_key(
+    api_client: TestClient, db_session: Session
+) -> None:
+    vendor, _po = _seed_tenant_vendor_and_po(db_session)
+
+    # I-3: unknown vendor_id -> 404
+    r_unknown_id = api_client.post(
+        "/v1/invoices",
+        json=_sample_payload(vendor_id=uuid.uuid4(), raw_text="Unknown vendor id test"),
+        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "vend-unknown-id"},
+    )
+    assert r_unknown_id.status_code == 404
+
+    # I-3: mismatched vendor_id + vendor_code -> 422
+    r_mismatch = api_client.post(
+        "/v1/invoices",
+        json=_sample_payload(
+            vendor_id=vendor.id,
+            vendor_code="VEND-WRONG",
+            raw_text="Mismatched vendor id and code test",
+        ),
+        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "vend-mismatch"},
+    )
+    assert r_mismatch.status_code == 422
+
+    # I-3: unknown vendor_code alone -> 201 PENDING_APPROVAL / VENDOR_NOT_FOUND
+    r_unknown_code = api_client.post(
+        "/v1/invoices",
+        json=_sample_payload(
+            vendor_code="VEND-UNRECOGNIZED",
+            invoice_number="INV-UNKNOWN-CODE",
+            raw_text="Unknown vendor code invoice",
+        ),
+        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "vend-unknown-code"},
+    )
+    assert r_unknown_code.status_code == 201
+    assert r_unknown_code.json()["invoice"]["vendor_id"] is None
+    assert r_unknown_code.json()["reconciliation_case"]["status"] == "PENDING_APPROVAL"
+    assert r_unknown_code.json()["reconciliation_case"]["reason_code"] == "VENDOR_NOT_FOUND"
+
+    # M-4: CRLF vs LF retry with same Idempotency-Key replays cleanly
+    lf_payload = _sample_payload(
+        vendor_id=vendor.id,
+        invoice_number="INV-CRLF-1",
+        raw_text="Line 1\nLine 2\nTotal Due: 250.00 EUR",
+    )
+    crlf_payload = {
+        **lf_payload,
+        "raw_text": "Line 1\r\nLine 2\r\nTotal Due: 250.00 EUR",
+    }
+    r_lf = api_client.post(
+        "/v1/invoices",
+        json=lf_payload,
+        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "idem-crlf-1"},
+    )
+    assert r_lf.status_code == 201
+    r_crlf = api_client.post(
+        "/v1/invoices",
+        json=crlf_payload,
+        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "idem-crlf-1"},
+    )
+    assert r_crlf.status_code == 201
+    assert r_crlf.headers.get(IDEMPOTENCY_REPLAY_HEADER) == "true"
+    assert r_crlf.json() == r_lf.json()
+
+    # M-7: expired IdempotencyKey is reclaimed and succeeds on retry
+    expired_payload = _sample_payload(
+        vendor_id=vendor.id,
+        invoice_number="INV-EXPIRED-1",
+        raw_text="Expired idempotency key test",
+    )
+    db_session.add(
+        IdempotencyKey(
+            id=uuid.uuid4(),
+            tenant_id="tenant_api_a",
+            endpoint="POST /v1/invoices",
+            idempotency_key="idem-expired-1",
+            request_fingerprint="f" * 64,
+            status=IdempotencyStatus.IN_PROGRESS,
+            expires_at=datetime.now(UTC) - timedelta(minutes=5),
+        )
+    )
+    db_session.commit()
+
+    r_expired = api_client.post(
+        "/v1/invoices",
+        json=expired_payload,
+        headers={"X-Tenant-Id": "tenant_api_a", "Idempotency-Key": "idem-expired-1"},
+    )
+    assert r_expired.status_code == 201
+    assert r_expired.json()["invoice"]["invoice_number"] == "INV-EXPIRED-1"

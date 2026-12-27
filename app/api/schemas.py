@@ -1,25 +1,30 @@
-import hashlib
 import re
 import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.currency import validate_currency_code
+from app.core.hashing import canonicalize_raw_text, compute_document_hash
 from app.db.enums import ReconciliationStatus
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+MAX_RAW_TEXT_LENGTH = 200_000
 
-
-def canonicalize_raw_text(raw_text: str) -> str:
-    """Normalize line endings so SHA-256 document hashes are stable across platforms."""
-    return raw_text.replace("\r\n", "\n").replace("\r", "\n")
-
-
-def compute_document_hash(raw_text: str) -> str:
-    """Compute SHA-256 hex digest of canonicalized invoice raw_text."""
-    return hashlib.sha256(canonicalize_raw_text(raw_text).encode("utf-8")).hexdigest()
+__all__ = [
+    "AuditEventResponse",
+    "InvoiceDetailResponse",
+    "InvoiceIngestRequest",
+    "InvoiceIngestResponse",
+    "InvoiceSummaryResponse",
+    "MAX_RAW_TEXT_LENGTH",
+    "ReconciliationCaseDetailResponse",
+    "ReconciliationCaseListResponse",
+    "ReconciliationCaseSummaryResponse",
+    "canonicalize_raw_text",
+    "compute_document_hash",
+]
 
 
 class InvoiceIngestRequest(BaseModel):
@@ -38,7 +43,7 @@ class InvoiceIngestRequest(BaseModel):
     amount_minor: int
     currency: str
     extracted_iban: str | None = Field(default=None, max_length=34)
-    raw_text: str = Field(min_length=1)
+    raw_text: str = Field(min_length=1, max_length=MAX_RAW_TEXT_LENGTH)
     source_filename: str = Field(min_length=1, max_length=255)
     document_hash: str | None = None
 
@@ -71,9 +76,10 @@ class InvoiceIngestRequest(BaseModel):
     @field_validator("raw_text")
     @classmethod
     def _validate_raw_text(cls, value: str) -> str:
-        if not value.strip():
+        canonical = canonicalize_raw_text(value)
+        if not canonical.strip():
             raise ValueError("raw_text must not be blank.")
-        return value
+        return canonical
 
     @field_validator("amount_minor", mode="before")
     @classmethod
@@ -100,6 +106,14 @@ class InvoiceIngestRequest(BaseModel):
         if not _SHA256_HEX_RE.match(stripped):
             raise ValueError("document_hash must be a 64-character hexadecimal SHA-256 digest.")
         return stripped.lower()
+
+    @model_validator(mode="after")
+    def _verify_document_hash(self) -> "InvoiceIngestRequest":
+        if self.document_hash is not None:
+            expected = compute_document_hash(self.raw_text)
+            if self.document_hash != expected:
+                raise ValueError("document_hash does not match SHA-256 of raw_text.")
+        return self
 
 
 class AuditEventResponse(BaseModel):

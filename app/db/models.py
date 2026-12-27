@@ -304,6 +304,11 @@ class IdempotencyKey(Base):
             "(response_status_code >= 100 AND response_status_code < 600)",
             name="response_status_code_http",
         ),
+        CheckConstraint(
+            "status != 'COMPLETED' OR "
+            "(response_status_code IS NOT NULL AND response_body IS NOT NULL)",
+            name="completed_has_response",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

@@ -59,6 +59,11 @@ def upgrade() -> None:
             "(response_status_code >= 100 AND response_status_code < 600)",
             name=op.f("ck_idempotency_keys_response_status_code_http"),
         ),
+        sa.CheckConstraint(
+            "status != 'COMPLETED' OR "
+            "(response_status_code IS NOT NULL AND response_body IS NOT NULL)",
+            name=op.f("ck_idempotency_keys_completed_has_response"),
+        ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_idempotency_keys")),
         sa.UniqueConstraint(
             "tenant_id",

@@ -1,6 +1,9 @@
+import re
 from typing import Annotated
 
 from fastapi import Header, HTTPException
+
+_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 
 def get_tenant_id(
@@ -13,10 +16,12 @@ def get_tenant_id(
     ``tenant_id`` inside request JSON bodies.
     """
     normalized = x_tenant_id.strip()
-    if not normalized or len(normalized) > 64:
+    if not _TENANT_ID_RE.match(normalized):
         raise HTTPException(
             status_code=422,
-            detail="X-Tenant-Id header must be a non-empty string up to 64 characters.",
+            detail=(
+                "X-Tenant-Id header must be 1-64 characters matching [A-Za-z0-9._:-]."
+            ),
         )
     return normalized
 
@@ -26,9 +31,16 @@ def get_idempotency_key(
 ) -> str:
     """Extract and validate the required Idempotency-Key header."""
     normalized = idempotency_key.strip()
-    if not normalized or len(normalized) > 128:
+    if (
+        not normalized
+        or len(normalized) > 128
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in normalized)
+    ):
         raise HTTPException(
             status_code=422,
-            detail="Idempotency-Key header must be a non-empty string up to 128 characters.",
+            detail=(
+                "Idempotency-Key header must be 1-128 printable characters "
+                "without ASCII control characters."
+            ),
         )
     return normalized

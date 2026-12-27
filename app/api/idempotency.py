@@ -49,7 +49,16 @@ def claim_idempotency_key(
     request_fingerprint: str,
     ttl_hours: int,
 ) -> IdempotencyClaimResult:
-    """Atomically claim or replay an idempotency key using ON CONFLICT DO NOTHING."""
+    """Atomically claim or replay an idempotency key using ON CONFLICT DO NOTHING.
+
+    Transaction semantics: In single-transaction callers (like POST /v1/invoices),
+    the IN_PROGRESS row shares the caller's DB transaction so invoice writes,
+    audit events, and COMPLETED state commit atomically with no orphaned
+    IN_PROGRESS zombies on process crash. Concurrent same-key requests serialize
+    on the PostgreSQL unique-key lock and replay COMPLETED once the first commits.
+    Existing IN_PROGRESS/FAILED rows (e.g., from future Phase 4+ multi-step LLM
+    workflows using separate claim commits) return 409 IN_PROGRESS or reclaim.
+    """
     now_utc = datetime.now(UTC)
     expires_at = now_utc + timedelta(hours=ttl_hours)
 
@@ -114,11 +123,16 @@ def claim_idempotency_key(
         session.flush()
         return IdempotencyClaimResult(action="PROCEED", record_id=existing.id)
 
+    if existing.response_status_code is None or existing.response_body is None:
+        raise RuntimeError(
+            f"COMPLETED idempotency record {existing.id} is missing stored response data."
+        )
+
     return IdempotencyClaimResult(
         action="REPLAY",
         record_id=existing.id,
-        status_code=existing.response_status_code or 200,
-        response_body=existing.response_body or {},
+        status_code=existing.response_status_code,
+        response_body=existing.response_body,
     )
 
 

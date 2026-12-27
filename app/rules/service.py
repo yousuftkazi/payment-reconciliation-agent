@@ -197,22 +197,28 @@ def reconcile_invoice(
 
         vendor: Vendor | None = None
         if invoice.vendor_id is not None:
+            # Lock vendor row to serialize concurrent duplicate-invoice checks per vendor.
             vendor = session.scalar(
-                select(Vendor).where(
+                select(Vendor)
+                .where(
                     Vendor.tenant_id == normalized_tenant_id,
                     Vendor.id == invoice.vendor_id,
                 )
+                .with_for_update()
             )
 
         po: PurchaseOrder | None = None
         po_ref = invoice.po_number_ref.strip() if invoice.po_number_ref else ""
         if vendor is not None and po_ref:
+            # Lock PO row to serialize concurrent PO double-consumption checks.
             po = session.scalar(
-                select(PurchaseOrder).where(
+                select(PurchaseOrder)
+                .where(
                     PurchaseOrder.tenant_id == normalized_tenant_id,
                     PurchaseOrder.vendor_id == vendor.id,
                     PurchaseOrder.po_number == po_ref,
                 )
+                .with_for_update()
             )
 
         duplicate_invoice_id = _find_prior_duplicate_invoice_id(

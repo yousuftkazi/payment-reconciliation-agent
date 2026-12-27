@@ -5,7 +5,6 @@ Usage:
     uv run python -m scripts.seed_synthetic
 """
 
-import hashlib
 import json
 import sys
 import uuid
@@ -22,6 +21,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 from app.core.currency import validate_currency_code  # noqa: E402
+from app.core.hashing import compute_document_hash  # noqa: E402
 from app.db.models import Invoice, PurchaseOrder, Vendor  # noqa: E402
 from app.db.session import SessionLocal  # noqa: E402
 
@@ -34,11 +34,6 @@ class SeedSummary:
     vendors_inserted: int
     purchase_orders_inserted: int
     invoices_inserted: int
-
-
-def compute_document_hash(raw_text: str) -> str:
-    """Compute a deterministic SHA-256 hex digest for invoice raw text."""
-    return hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
 
 
 def load_fixtures(fixtures_path: Path | None = None) -> dict[str, Any]:

@@ -21,7 +21,6 @@ from app.api.schemas import (
     InvoiceIngestResponse,
     InvoiceSummaryResponse,
     ReconciliationCaseSummaryResponse,
-    canonicalize_raw_text,
     compute_document_hash,
 )
 from app.core.config import get_settings
@@ -35,6 +34,29 @@ _INGEST_ENDPOINT: Final[str] = "POST /v1/invoices"
 _AUDIT_EVENT_INVOICE_RECEIVED: Final[str] = "INVOICE_RECEIVED"
 _AUDIT_ACTOR_TYPE_SYSTEM: Final[str] = "SYSTEM"
 _AUDIT_ACTOR_ID_INGESTION: Final[str] = "ingestion_api"
+ERROR_CODE_DOCUMENT_HASH_CONFLICT: Final[str] = "DOCUMENT_HASH_CONFLICT"
+
+
+def _normalize_iban(iban: str | None) -> str | None:
+    if not iban:
+        return None
+    normalized = "".join(iban.split()).upper()
+    return normalized or None
+
+
+def _invoice_matches_payload(
+    existing: Invoice,
+    payload: InvoiceIngestRequest,
+    resolved_vendor_id: uuid.UUID | None,
+) -> bool:
+    return (
+        existing.vendor_id == resolved_vendor_id
+        and existing.invoice_number == payload.invoice_number
+        and existing.po_number_ref == payload.po_number_ref
+        and existing.amount_minor == payload.amount_minor
+        and existing.currency == payload.currency
+        and _normalize_iban(existing.extracted_iban) == _normalize_iban(payload.extracted_iban)
+    )
 
 
 def _build_ingest_response(
@@ -56,6 +78,18 @@ def _resolve_vendor_id(
     tenant_id: str,
     payload: InvoiceIngestRequest,
 ) -> uuid.UUID | None:
+    """Resolve vendor strictly within tenant_id.
+
+    Contract:
+      - ``vendor_id`` is a strict internal FK reference: returns 404 if missing
+        within ``tenant_id``.
+      - ``vendor_code`` is a soft supplier identifier extracted from an invoice
+        document: when provided alone and unrecognized, resolves to ``None`` so
+        the invoice is ingested and deterministically routed to PENDING_APPROVAL
+        with ``RULE_VENDOR_NOT_FOUND``.
+      - When both ``vendor_id`` and ``vendor_code`` are supplied, they must
+        refer to the same vendor (otherwise 422).
+    """
     vendor_by_id: Vendor | None = None
     if payload.vendor_id is not None:
         vendor_by_id = db.scalar(
@@ -91,11 +125,61 @@ def _resolve_vendor_id(
     return None
 
 
+def _handle_existing_document(
+    db: Session,
+    *,
+    tenant_id: str,
+    existing: Invoice,
+    payload: InvoiceIngestRequest,
+    resolved_vendor_id: uuid.UUID | None,
+    claim_record_id: uuid.UUID,
+) -> JSONResponse:
+    if not _invoice_matches_payload(existing, payload, resolved_vendor_id):
+        db.rollback()
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": {
+                    "error_code": ERROR_CODE_DOCUMENT_HASH_CONFLICT,
+                    "message": (
+                        "An invoice with this document_hash already exists with "
+                        "different financial or header fields."
+                    ),
+                }
+            },
+        )
+
+    case = db.scalar(
+        select(ReconciliationCase).where(
+            ReconciliationCase.tenant_id == tenant_id,
+            ReconciliationCase.invoice_id == existing.id,
+        )
+    )
+    if case is None:
+        reconcile_invoice(db, tenant_id, existing.id, commit=False)
+        case = db.scalar(
+            select(ReconciliationCase).where(
+                ReconciliationCase.tenant_id == tenant_id,
+                ReconciliationCase.invoice_id == existing.id,
+            )
+        )
+    if case is None:
+        raise RuntimeError(f"Reconciliation case missing for invoice {existing.id}.")
+
+    body = _build_ingest_response(existing, case, duplicate_document=True)
+    complete_idempotency_key(db, claim_record_id, status_code=200, response_body=body)
+    db.commit()
+    return JSONResponse(status_code=200, content=body)
+
+
 @router.post(
     "",
     response_model=InvoiceIngestResponse,
     status_code=201,
-    responses={200: {"model": InvoiceIngestResponse}, 409: {"description": "Idempotency conflict"}},
+    responses={
+        200: {"model": InvoiceIngestResponse},
+        409: {"description": "Idempotency or document_hash conflict"},
+    },
 )
 def ingest_invoice(
     payload: InvoiceIngestRequest,
@@ -103,10 +187,15 @@ def ingest_invoice(
     tenant_id: Annotated[str, Depends(get_tenant_id)],
     idempotency_key: Annotated[str, Depends(get_idempotency_key)],
 ) -> JSONResponse:
-    """Idempotently ingest an invoice and run deterministic reconciliation atomically."""
+    """Idempotently ingest an invoice and run deterministic reconciliation atomically.
+
+    ``vendor_id`` is validated strictly (404 if missing in tenant), while an
+    unresolved ``vendor_code`` alone is ingested with ``vendor_id=None`` and
+    routed to PENDING_APPROVAL (``RULE_VENDOR_NOT_FOUND``).
+    """
     settings = get_settings()
-    canonical_raw_text = canonicalize_raw_text(payload.raw_text)
-    doc_hash = payload.document_hash or compute_document_hash(canonical_raw_text)
+    # payload.raw_text is already LF-canonicalized by InvoiceIngestRequest.
+    doc_hash = compute_document_hash(payload.raw_text)
     fingerprint = compute_request_fingerprint(payload.model_dump(mode="json"))
 
     try:
@@ -128,14 +217,20 @@ def ingest_invoice(
 
         if claim.action == "REPLAY":
             db.rollback()
+            if claim.status_code is None or claim.response_body is None:
+                raise RuntimeError("Idempotency replay returned incomplete response data.")
             return JSONResponse(
-                status_code=claim.status_code or 200,
-                content=claim.response_body or {},
+                status_code=claim.status_code,
+                content=claim.response_body,
                 headers={IDEMPOTENCY_REPLAY_HEADER: "true"},
             )
 
-        assert claim.record_id is not None
+        if claim.record_id is None:
+            raise RuntimeError("Idempotency claim succeeded without record_id.")
         claim_record_id = claim.record_id
+
+        # Validate vendor references before document_hash deduplication.
+        resolved_vendor_id = _resolve_vendor_id(db, tenant_id, payload)
 
         existing = db.scalar(
             select(Invoice).where(
@@ -144,29 +239,14 @@ def ingest_invoice(
             )
         )
         if existing is not None:
-            case = db.scalar(
-                select(ReconciliationCase).where(
-                    ReconciliationCase.tenant_id == tenant_id,
-                    ReconciliationCase.invoice_id == existing.id,
-                )
+            return _handle_existing_document(
+                db,
+                tenant_id=tenant_id,
+                existing=existing,
+                payload=payload,
+                resolved_vendor_id=resolved_vendor_id,
+                claim_record_id=claim_record_id,
             )
-            if case is None:
-                reconcile_invoice(db, tenant_id, existing.id, commit=False)
-                case = db.scalar(
-                    select(ReconciliationCase).where(
-                        ReconciliationCase.tenant_id == tenant_id,
-                        ReconciliationCase.invoice_id == existing.id,
-                    )
-                )
-            if case is None:
-                raise RuntimeError(f"Reconciliation case missing for invoice {existing.id}.")
-
-            body = _build_ingest_response(existing, case, duplicate_document=True)
-            complete_idempotency_key(db, claim_record_id, status_code=200, response_body=body)
-            db.commit()
-            return JSONResponse(status_code=200, content=body)
-
-        resolved_vendor_id = _resolve_vendor_id(db, tenant_id, payload)
 
         invoice = Invoice(
             id=uuid.uuid4(),
@@ -178,7 +258,7 @@ def ingest_invoice(
             currency=payload.currency,
             extracted_iban=payload.extracted_iban,
             document_hash=doc_hash,
-            raw_text=canonical_raw_text,
+            raw_text=payload.raw_text,
             source_filename=payload.source_filename,
         )
         try:
@@ -194,28 +274,14 @@ def ingest_invoice(
             )
             if concurrent_existing is None:
                 raise
-            case = db.scalar(
-                select(ReconciliationCase).where(
-                    ReconciliationCase.tenant_id == tenant_id,
-                    ReconciliationCase.invoice_id == concurrent_existing.id,
-                )
+            return _handle_existing_document(
+                db,
+                tenant_id=tenant_id,
+                existing=concurrent_existing,
+                payload=payload,
+                resolved_vendor_id=resolved_vendor_id,
+                claim_record_id=claim_record_id,
             )
-            if case is None:
-                reconcile_invoice(db, tenant_id, concurrent_existing.id, commit=False)
-                case = db.scalar(
-                    select(ReconciliationCase).where(
-                        ReconciliationCase.tenant_id == tenant_id,
-                        ReconciliationCase.invoice_id == concurrent_existing.id,
-                    )
-                )
-            if case is None:
-                raise RuntimeError(
-                    f"Reconciliation case missing for invoice {concurrent_existing.id}."
-                ) from None
-            body = _build_ingest_response(concurrent_existing, case, duplicate_document=True)
-            complete_idempotency_key(db, claim_record_id, status_code=200, response_body=body)
-            db.commit()
-            return JSONResponse(status_code=200, content=body)
 
         db.add(
             AuditEvent(
