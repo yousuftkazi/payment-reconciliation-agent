@@ -1,12 +1,13 @@
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Literal
+from typing import Final, Literal
 
 from app.core.currency import major_to_minor, validate_currency_code
 from app.llm.schemas import ExtractedInvoiceFields
 
 _STRICT_DECIMAL_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+MAX_BIGINT_MINOR: Final[int] = 9_223_372_036_854_775_807
 
 
 class ExtractionParseError(ValueError):
@@ -92,6 +93,11 @@ def parse_amount_major_to_minor(amount_major_str: str, currency: str) -> tuple[i
         raise ExtractionParseError(
             "INVALID_AMOUNT_NON_POSITIVE",
             f"Invoice amount must be greater than zero, got {amount_major_str!r}.",
+        )
+    if amount_minor > MAX_BIGINT_MINOR:
+        raise ExtractionParseError(
+            "INVALID_AMOUNT_OUT_OF_RANGE",
+            "Invoice amount exceeds supported integer minor-unit maximum.",
         )
 
     return amount_minor, validated_currency

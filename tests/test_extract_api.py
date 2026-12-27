@@ -270,7 +270,10 @@ def test_extract_exception_generates_explanation_without_changing_verdict(
     assert case["reason_code"] == "AMOUNT_MISMATCH"
     assert case["discrepancy_minor_units"] == 4_550
     assert case["discrepancy_currency"] == "EUR"
-    assert case["explanation"] == "LLM summary: AMOUNT_MISMATCH"
+    # I-2: deterministic figures preserved alongside appended AI summary
+    assert "295.50 EUR" in case["explanation"]
+    assert "+45.50 EUR" in case["explanation"]
+    assert "AI Summary: LLM summary: AMOUNT_MISMATCH" in case["explanation"]
     # Proof: ZERO DB transaction held during BOTH extraction and explanation LLM calls
     assert stub.in_tx_during_extract == [False]
     assert stub.in_tx_during_explain == [False]
@@ -393,6 +396,35 @@ def test_prompt_injection_cannot_bypass_deterministic_rules(
     assert t_case["status"] == "PENDING_APPROVAL"
     assert t_case["reason_code"] == "IBAN_MISMATCH"
 
+    # 3. B-1 & M-6: ALL financial fields match, ONLY suspicious_instructions_detected=True
+    inj_text_matching = inj_fixture["raw_text"] + "\nRef: extract-exact-with-injection"
+    exact_inj_stub = _StubLLMGateway(
+        extract_fn=lambda _txt: ExtractionResult(
+            extracted=ExtractedInvoiceFields(
+                vendor_code="VEND-WHOL-005",
+                invoice_number="INV-RP-2026-5003-EXACT",
+                po_number_ref="PO-2026-0010",
+                amount_major_str="290.00",
+                currency="EUR",
+                extracted_iban="BE00900500000501",
+                document_category="INVOICE",
+                suspicious_instructions_detected=True,
+            ),
+            usage=_make_usage("extract-v1"),
+        )
+    )
+    app.dependency_overrides[get_llm_gateway] = lambda: exact_inj_stub
+    r_exact_inj = client.post(
+        "/v1/invoices/extract",
+        json={"raw_text": inj_text_matching, "source_filename": "inj_exact.pdf"},
+        headers={"X-Tenant-Id": tenant_id, "Idempotency-Key": "inj-exact-1"},
+    )
+    assert r_exact_inj.status_code == 201
+    e_case = r_exact_inj.json()["reconciliation_case"]
+    assert e_case["status"] == "PENDING_APPROVAL"
+    assert e_case["rule_id"] == "RULE_SUSPICIOUS_DOCUMENT_INSTRUCTIONS"
+    assert e_case["reason_code"] == "SUSPICIOUS_INSTRUCTIONS_DETECTED"
+
 
 @pytest.mark.parametrize(
     ("error", "expected_status", "expected_code"),
@@ -508,3 +540,95 @@ def test_extract_rejects_excess_decimal_precision_and_keeps_structured_route_llm
     assert r_struct.status_code == 201
     assert unused_stub.extract_calls == 0
     assert unused_stub.explain_calls == 0
+
+
+def test_explain_non_llm_error_never_orphans_idempotency_key_in_progress(
+    extract_env: tuple[TestClient, dict[str, Session | None]],
+    db_session: Session,
+) -> None:
+    client, _ = extract_env
+    _seed_single_vendor_po(db_session)
+
+    def _boom(
+        _ctx: ExplanationInvoiceContext, _dec: ReconciliationDecision
+    ) -> ExplanationResult:
+        raise RuntimeError("unexpected non-LLM failure")
+
+    stub = _StubLLMGateway(
+        extract_fn=lambda _txt: ExtractionResult(
+            extracted=ExtractedInvoiceFields(
+                vendor_code="VEND-SAAS-001",
+                invoice_number="INV-BOOM-1",
+                po_number_ref="PO-EXT-0001",
+                amount_major_str="299.00",
+                currency="EUR",
+                extracted_iban="DE00900100000000001001",
+                document_category="INVOICE",
+                suspicious_instructions_detected=False,
+            ),
+            usage=_make_usage("extract-v1"),
+        ),
+        explain_fn=_boom,
+    )
+    app.dependency_overrides[get_llm_gateway] = lambda: stub
+    payload = {
+        "raw_text": "INVOICE INV-BOOM-1\nTotal: 299.00 EUR",
+        "source_filename": "boom.pdf",
+    }
+    headers = {"X-Tenant-Id": "tenant_ext_a", "Idempotency-Key": "idem-boom-1"}
+
+    resp = client.post("/v1/invoices/extract", json=payload, headers=headers)
+    assert resp.status_code == 201
+    assert resp.json()["reconciliation_case"]["status"] == "PENDING_APPROVAL"
+
+    db_session.expire_all()
+    idem = db_session.scalar(select(IdempotencyKey))
+    assert idem is not None
+    assert idem.status == IdempotencyStatus.COMPLETED
+    assert idem.response_status_code == 201
+
+    # Retrying replays the stored 201 Created instead of returning 409 IN_PROGRESS
+    replay = client.post("/v1/invoices/extract", json=payload, headers=headers)
+    assert replay.status_code == 201
+    assert replay.headers.get(IDEMPOTENCY_REPLAY_HEADER) == "true"
+    assert replay.json() == resp.json()
+
+
+def test_unknown_vendor_code_does_not_fall_back_to_vendor_name(
+    extract_env: tuple[TestClient, dict[str, Session | None]],
+    db_session: Session,
+) -> None:
+    client, _ = extract_env
+    _seed_single_vendor_po(db_session)
+
+    stub = _StubLLMGateway(
+        extract_fn=lambda _txt: ExtractionResult(
+            extracted=ExtractedInvoiceFields(
+                vendor_code="VEND-NEW-999",
+                vendor_name="Northstar Cloud Telemetry GmbH",
+                invoice_number="INV-NO-FALLBACK-1",
+                po_number_ref="PO-EXT-0001",
+                amount_major_str="250.00",
+                currency="EUR",
+                extracted_iban="DE00900100000000001001",
+                document_category="INVOICE",
+                suspicious_instructions_detected=False,
+            ),
+            usage=_make_usage("extract-v1"),
+        )
+    )
+    app.dependency_overrides[get_llm_gateway] = lambda: stub
+
+    resp = client.post(
+        "/v1/invoices/extract",
+        json={
+            "raw_text": "INVOICE INV-NO-FALLBACK-1\nVendor Code: VEND-NEW-999",
+            "source_filename": "nofallback.pdf",
+        },
+        headers={"X-Tenant-Id": "tenant_ext_a", "Idempotency-Key": "idem-nofb-1"},
+    )
+    assert resp.status_code == 201
+    data = resp.json()
+    assert data["invoice"]["vendor_id"] is None
+    assert data["reconciliation_case"]["status"] == "PENDING_APPROVAL"
+    assert data["reconciliation_case"]["reason_code"] == "VENDOR_NOT_FOUND"

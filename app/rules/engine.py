@@ -293,6 +293,19 @@ def evaluate_reconciliation(
                 )
             )
 
+    # 7b. Suspicious document instructions (prompt-injection guardrail)
+    if context.suspicious_instructions_detected:
+        findings.append(
+            RuleFinding(
+                rule_id=RuleId.RULE_SUSPICIOUS_DOCUMENT_INSTRUCTIONS,
+                reason_code=ReasonCode.SUSPICIOUS_INSTRUCTIONS_DETECTED,
+                explanation=(
+                    "Document contains suspicious override or prompt-injection "
+                    "instructions and requires manual approval."
+                ),
+            )
+        )
+
     # 8. Exact match when no findings fired
     if not findings:
         if inv_currency is None or po is None:

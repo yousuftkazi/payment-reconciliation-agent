@@ -1,4 +1,5 @@
 import re
+from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Header, HTTPException
@@ -47,6 +48,21 @@ def get_idempotency_key(
     return normalized
 
 
-def get_llm_gateway() -> LLMGateway:
-    """Provide the configured model-agnostic LLM gateway (overridable in tests)."""
+@lru_cache(maxsize=1)
+def _get_cached_llm_gateway() -> LLMGateway:
     return create_llm_gateway(get_settings())
+
+
+def get_llm_gateway() -> LLMGateway:
+    """Provide the cached model-agnostic LLM gateway (overridable in tests)."""
+    return _get_cached_llm_gateway()
+
+
+def close_cached_llm_gateway() -> None:
+    """Close and clear the cached LLM gateway client pool on application shutdown."""
+    if _get_cached_llm_gateway.cache_info().currsize > 0:
+        gateway = _get_cached_llm_gateway()
+        close_fn = getattr(gateway, "close", None)
+        if callable(close_fn):
+            close_fn()
+    _get_cached_llm_gateway.cache_clear()

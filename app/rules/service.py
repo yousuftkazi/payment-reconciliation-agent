@@ -133,6 +133,7 @@ def reconcile_invoice(
     *,
     approval_threshold_minor: int | None = None,
     approval_threshold_currency: str | None = None,
+    suspicious_instructions_detected: bool = False,
     commit: bool = True,
 ) -> ReconciliationDecision:
     """Evaluate and durably persist a reconciliation decision in one transaction.
@@ -268,6 +269,7 @@ def reconcile_invoice(
             ),
             duplicate_invoice_id=duplicate_invoice_id,
             po_consumed_by_invoice_id=po_consumed_by_invoice_id,
+            suspicious_instructions_detected=suspicious_instructions_detected,
             approval_threshold_minor=threshold_minor,
             approval_threshold_currency=threshold_currency,
         )

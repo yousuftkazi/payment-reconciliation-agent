@@ -1,4 +1,4 @@
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -62,7 +62,9 @@ class DiscrepancyExplanation(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     summary: str = Field(min_length=1, max_length=2000)
-    recommended_reviewer_checks: list[str] = Field(default_factory=list)
+    recommended_reviewer_checks: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(
+        default_factory=list, max_length=10
+    )
 
     @field_validator("summary")
     @classmethod

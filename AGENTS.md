@@ -24,7 +24,7 @@
 - **API:** FastAPI + Pydantic v2 with explicit request/response schemas validating all external inputs.
 - **Database:** PostgreSQL + SQLAlchemy 2.x + `psycopg3` + Alembic migrations. Use transactions for atomic writes and enforce DB constraints (unique keys, foreign keys, check constraints).
 - **Financial Precision:** NEVER use `float` or floating-point DB types. Store all monetary values as `BIGINT` integer minor units alongside an ISO 4217 currency code, using an explicit currency-exponent map (e.g., EUR/USD=2, JPY=0, BHD=3). Never silently round or compare different currencies without an explicit FX policy.
-- **LLM:** Use `google-genai` (`from google import genai`)—never deprecated `google.generativeai`. Isolate all provider code inside `app/llm/gateway.py` with structured outputs, Pydantic validation, explicit timeouts, and bounded retries.
+- **LLM:** Use `google-genai` (`from google import genai`)—never deprecated `google.generativeai`. Isolate all provider code inside `app/llm/providers/` behind `app/llm/gateway.py` with structured outputs, Pydantic validation, explicit timeouts, and bounded retries.
 - **MCP:** Pin `mcp>=2,<3` (`from mcp.server import MCPServer`) targeting protocol revision `2026-07-28` (stateless Streamable HTTP when remote). Expose strictly **read-only** financial lookup tools; never expose tools that mutate invoices, vendors, payouts, or ledger balances. Validate all tool arguments independently of the LLM.
 
 ## 4. Separation of Responsibilities & Safety

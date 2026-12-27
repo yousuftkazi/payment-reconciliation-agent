@@ -33,7 +33,6 @@ from app.llm.gateway import LLMGateway
 from app.llm.parser import ExtractionParseError, parse_extracted_invoice
 from app.llm.schemas import (
     ExplanationInvoiceContext,
-    LLMError,
     LLMProviderError,
     LLMTimeoutError,
     LLMValidationError,
@@ -351,15 +350,16 @@ def _resolve_extracted_vendor_id(
     vendor_code: str | None,
     vendor_name: str | None,
 ) -> uuid.UUID | None:
-    if vendor_code:
+    # When an explicit vendor_code is present, fail closed if unrecognized
+    # instead of falling back to vendor_name (prevents cross-vendor misattribution).
+    if vendor_code is not None:
         vendor = db.scalar(
             select(Vendor).where(
                 Vendor.tenant_id == tenant_id,
                 Vendor.vendor_code == vendor_code,
             )
         )
-        if vendor is not None:
-            return vendor.id
+        return vendor.id if vendor is not None else None
 
     if vendor_name:
         matches = db.scalars(
@@ -470,26 +470,41 @@ def extract_and_ingest_invoice(
     try:
         extraction = gateway.extract_invoice(payload.raw_text)
         parsed = parse_extracted_invoice(extraction.extracted)
-    except LLMTimeoutError as exc:
+    except LLMTimeoutError:
         mark_idempotency_failed(db, claim_record_id)
         db.commit()
         return JSONResponse(
             status_code=502,
-            content={"detail": {"error_code": "LLM_TIMEOUT", "message": str(exc)}},
+            content={
+                "detail": {
+                    "error_code": "LLM_TIMEOUT",
+                    "message": "LLM extraction request timed out.",
+                }
+            },
         )
-    except LLMProviderError as exc:
+    except LLMProviderError:
         mark_idempotency_failed(db, claim_record_id)
         db.commit()
         return JSONResponse(
             status_code=502,
-            content={"detail": {"error_code": "LLM_PROVIDER_ERROR", "message": str(exc)}},
+            content={
+                "detail": {
+                    "error_code": "LLM_PROVIDER_ERROR",
+                    "message": "LLM extraction provider request failed.",
+                }
+            },
         )
-    except LLMValidationError as exc:
+    except LLMValidationError:
         mark_idempotency_failed(db, claim_record_id)
         db.commit()
         return JSONResponse(
             status_code=422,
-            content={"detail": {"error_code": "LLM_INVALID_OUTPUT", "message": str(exc)}},
+            content={
+                "detail": {
+                    "error_code": "LLM_INVALID_OUTPUT",
+                    "message": "LLM extraction output failed schema validation.",
+                }
+            },
         )
     except ExtractionParseError as exc:
         mark_idempotency_failed(db, claim_record_id)
@@ -601,7 +616,15 @@ def extract_and_ingest_invoice(
         db.flush()
 
         # Deterministic verdict computed inside the same tx (no caller threshold overrides).
-        decision = reconcile_invoice(db, tenant_id, invoice.id, commit=False)
+        decision = reconcile_invoice(
+            db,
+            tenant_id,
+            invoice.id,
+            suspicious_instructions_detected=(
+                extraction.extracted.suspicious_instructions_detected
+            ),
+            commit=False,
+        )
 
         case = db.scalar(
             select(ReconciliationCase).where(
@@ -612,15 +635,20 @@ def extract_and_ingest_invoice(
         if case is None:
             raise RuntimeError(f"Reconciliation case missing for invoice {invoice.id}.")
 
+        # Always persist the deterministic 201 idempotency response in Tx #2 so a crash
+        # or error during the optional explanation step can never orphan IN_PROGRESS.
+        deterministic_body = _build_ingest_response(invoice, case, duplicate_document=False)
+        complete_idempotency_key(
+            db, claim_record_id, status_code=201, response_body=deterministic_body
+        )
+
         needs_explanation = (
             case.status == ReconciliationStatus.PENDING_APPROVAL
             and settings.llm_explanation_enabled
         )
         if not needs_explanation:
-            body = _build_ingest_response(invoice, case, duplicate_document=False)
-            complete_idempotency_key(db, claim_record_id, status_code=201, response_body=body)
             db.commit()
-            return JSONResponse(status_code=201, content=body)
+            return JSONResponse(status_code=201, content=deterministic_body)
 
         case_id = case.id
         invoice_id = invoice.id
@@ -646,10 +674,13 @@ def extract_and_ingest_invoice(
     explanation_result = None
     try:
         explanation_result = gateway.explain_reconciliation(explanation_ctx, decision)
-    except LLMError:
+    except Exception:
         explanation_result = None
 
-    # Tx #3: persist optional explanation + audit event + COMPLETED idempotency record
+    if explanation_result is None:
+        return JSONResponse(status_code=201, content=deterministic_body)
+
+    # Tx #3 (best-effort): append AI summary without clobbering deterministic figures
     try:
         locked_case = db.scalar(
             select(ReconciliationCase)
@@ -666,14 +697,17 @@ def extract_and_ingest_invoice(
             )
         )
         if locked_case is None or persisted_invoice is None:
-            raise RuntimeError("Persisted invoice or reconciliation case vanished.")
+            db.rollback()
+            return JSONResponse(status_code=201, content=deterministic_body)
 
-        if (
-            explanation_result is not None
-            and locked_case.status == ReconciliationStatus.PENDING_APPROVAL
-        ):
-            # Update ONLY explanation; preserve all deterministic verdict fields.
-            locked_case.explanation = explanation_result.explanation.summary
+        if locked_case.status == ReconciliationStatus.PENDING_APPROVAL:
+            deterministic_text = locked_case.explanation or ""
+            ai_summary = explanation_result.explanation.summary
+            locked_case.explanation = (
+                f"{deterministic_text}\n\nAI Summary: {ai_summary}"
+                if deterministic_text
+                else ai_summary
+            )
             exp_usage = explanation_result.usage
             db.add(
                 AuditEvent(
@@ -686,7 +720,7 @@ def extract_and_ingest_invoice(
                     document_hash=doc_hash,
                     payload={
                         **exp_usage.model_dump(mode="json"),
-                        "summary": explanation_result.explanation.summary,
+                        "summary": ai_summary,
                         "recommended_reviewer_checks": (
                             explanation_result.explanation.recommended_reviewer_checks
                         ),
@@ -701,7 +735,7 @@ def extract_and_ingest_invoice(
         return JSONResponse(status_code=201, content=body)
     except Exception:
         db.rollback()
-        raise
+        return JSONResponse(status_code=201, content=deterministic_body)
 
 
 @router.get("/{invoice_id}", response_model=InvoiceDetailResponse)

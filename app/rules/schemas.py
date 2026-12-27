@@ -31,6 +31,7 @@ class RuleId(StrEnum):
     RULE_CURRENCY_MISMATCH = "RULE_CURRENCY_MISMATCH"
     RULE_AMOUNT_MISMATCH = "RULE_AMOUNT_MISMATCH"
     RULE_HIGH_VALUE_THRESHOLD = "RULE_HIGH_VALUE_THRESHOLD"
+    RULE_SUSPICIOUS_DOCUMENT_INSTRUCTIONS = "RULE_SUSPICIOUS_DOCUMENT_INSTRUCTIONS"
     RULE_EXACT_MATCH = "RULE_EXACT_MATCH"
 
 
@@ -47,6 +48,7 @@ class ReasonCode(StrEnum):
     AMOUNT_MISMATCH = "AMOUNT_MISMATCH"
     ABOVE_APPROVAL_THRESHOLD = "ABOVE_APPROVAL_THRESHOLD"
     FX_POLICY_REQUIRED = "FX_POLICY_REQUIRED"
+    SUSPICIOUS_INSTRUCTIONS_DETECTED = "SUSPICIOUS_INSTRUCTIONS_DETECTED"
     EXACT_MATCH = "EXACT_MATCH"
 
 
@@ -116,6 +118,7 @@ class ReconciliationContext(BaseModel):
     purchase_order: PurchaseOrderInput | None = None
     duplicate_invoice_id: uuid.UUID | None = None
     po_consumed_by_invoice_id: uuid.UUID | None = None
+    suspicious_instructions_detected: bool = False
     approval_threshold_minor: int = 50_000
     approval_threshold_currency: str = "EUR"
 
