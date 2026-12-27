@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.routing import Route
 
 from app.api.deps import close_cached_llm_gateway
 from app.api.routes import cases, invoices
@@ -24,10 +25,11 @@ class HealthResponse(BaseModel):
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    mcp_http_app.refresh_http_app()
-    async with mcp_server.session_manager.run():
-        yield
-    close_cached_llm_gateway()
+    try:
+        async with mcp_http_app.lifespan():
+            yield
+    finally:
+        close_cached_llm_gateway()
 
 
 app = FastAPI(
@@ -56,7 +58,12 @@ def health_check(db: Annotated[Session, Depends(get_db)]) -> HealthResponse | JS
     return HealthResponse(status="ok", database="connected")
 
 
-# Mount at "/" with streamable_http_path="/mcp" after FastAPI routes so POST /mcp
-# is served directly without Starlette's 307 trailing-slash redirect while /health,
-# /v1/*, and unknown-path 404 responses remain unaffected.
-app.mount("/", mcp_http_app)
+# Register only /mcp and /mcp/ directly (instead of a catch-all "/" mount) so
+# POST /mcp works with zero 307 redirect while FastAPI's native 405 Method Not
+# Allowed and 404 responses on /health and /v1/* remain completely intact.
+app.router.routes.append(
+    Route("/mcp", endpoint=mcp_http_app, methods=["GET", "POST", "DELETE"])
+)
+app.router.routes.append(
+    Route("/mcp/", endpoint=mcp_http_app, methods=["GET", "POST", "DELETE"])
+)

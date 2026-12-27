@@ -1,7 +1,8 @@
 from functools import lru_cache
+from typing import Annotated
 
 from pydantic import Field, SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.core.currency import validate_currency_code
 
@@ -29,6 +30,34 @@ class Settings(BaseSettings):
     llm_timeout_ms: int = Field(default=30_000, gt=0)
     llm_max_retries: int = Field(default=3, ge=1, le=10)
     llm_explanation_enabled: bool = True
+
+    mcp_allowed_hosts: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    )
+
+    @field_validator("mcp_allowed_hosts", mode="before")
+    @classmethod
+    def _parse_mcp_allowed_hosts(cls, value: object) -> list[str]:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith("["):
+                import json
+
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, list):
+                    raise ValueError("mcp_allowed_hosts JSON value must be a list of strings.")
+                hosts = [str(item).strip() for item in parsed if str(item).strip()]
+            else:
+                hosts = [item.strip() for item in stripped.split(",") if item.strip()]
+        elif isinstance(value, list):
+            hosts = [str(item).strip() for item in value if str(item).strip()]
+        else:
+            raise ValueError(
+                "mcp_allowed_hosts must be a list of strings or comma-separated string."
+            )
+        if not hosts:
+            raise ValueError("mcp_allowed_hosts must contain at least one host pattern.")
+        return hosts
 
     @field_validator("approval_threshold_currency")
     @classmethod

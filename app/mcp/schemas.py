@@ -7,7 +7,9 @@ returned by these schemas.
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+MAX_EXPLANATION_CHARS = 2000
 
 
 class _ReadOnlySchema(BaseModel):
@@ -66,5 +68,5 @@ class ReconciliationCaseLookupResult(_ReadOnlySchema):
     reason_code: str | None
     discrepancy_minor_units: int | None
     discrepancy_currency: str | None
-    explanation: str | None
+    explanation: str | None = Field(default=None, max_length=MAX_EXPLANATION_CHARS)
     recent_audit_events: list[AuditEventSummary]

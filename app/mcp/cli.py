@@ -7,7 +7,7 @@ import sys
 
 import uvicorn
 
-from app.mcp.context import bind_tenant_context
+from app.mcp.context import bind_tenant_context, validate_tenant_id
 from app.mcp.server import mcp_server
 from app.mcp.transport import create_mcp_http_app
 
@@ -42,15 +42,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = parser.parse_args(argv)
     if args.transport == "stdio":
         # Never write logs or banners to stdout when running over stdio transport.
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, force=True)
-        tenant_id = args.tenant_id or os.getenv("MCP_STDIO_TENANT_ID")
-        if tenant_id:
-            with bind_tenant_context(tenant_id):
-                mcp_server.run(transport="stdio")
-        else:
+        raw_tenant_id = (
+            args.tenant_id if args.tenant_id is not None else os.getenv("MCP_STDIO_TENANT_ID")
+        )
+        if raw_tenant_id is None:
+            parser.error("stdio mode requires --tenant-id or MCP_STDIO_TENANT_ID.")
+        try:
+            tenant_id = validate_tenant_id(raw_tenant_id)
+        except ValueError as exc:
+            parser.error(f"Invalid tenant_id for stdio mode: {exc}")
+        with bind_tenant_context(tenant_id):
             mcp_server.run(transport="stdio")
         return
 

@@ -7,17 +7,28 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from mcp import Client
+from mcp_types import (
+    CLIENT_CAPABILITIES_META_KEY,
+    CLIENT_INFO_META_KEY,
+    PROTOCOL_VERSION_META_KEY,
+)
 from sqlalchemy import func, select
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.main import app
+from app.core.config import Settings
 from app.core.hashing import compute_document_hash
 from app.db.models import AuditEvent, Invoice, PurchaseOrder, ReconciliationCase, Vendor
+from app.mcp import cli as mcp_cli
 from app.mcp.context import bind_tenant_context, current_tenant_id
+from app.mcp.schemas import MAX_EXPLANATION_CHARS
 from app.mcp.server import mcp_server, override_mcp_session_factory
+from app.mcp.transport import create_mcp_http_app
 from app.rules.service import reconcile_invoice
 from scripts.seed_synthetic import load_fixtures, seed_database
 
@@ -31,6 +42,11 @@ EXPECTED_TOOLS = {
 _MCP_HTTP_HEADERS = {
     "Accept": "application/json, text/event-stream",
     "Content-Type": "application/json",
+}
+_MODERN_META = {
+    PROTOCOL_VERSION_META_KEY: "2026-07-28",
+    CLIENT_INFO_META_KEY: {"name": "pytest-client", "version": "0.1.0"},
+    CLIENT_CAPABILITIES_META_KEY: {},
 }
 
 
@@ -87,6 +103,7 @@ def _seed_and_commit(db_session: Session) -> tuple[str, dict[str, Any]]:
 def test_mcp_tool_registry_annotations_and_v2_invariants(mcp_test_env: None) -> None:
     async def _run() -> None:
         async with Client(mcp_server) as client:
+            assert client.protocol_version == "2026-07-28"
             response = await client.list_tools()
             tools = response.tools
             assert {tool.name for tool in tools} == EXPECTED_TOOLS
@@ -217,6 +234,22 @@ def test_mcp_happy_path_lookups_seeded_fixtures(
                 source_filename=f"bound_{idx}.txt",
             )
         )
+    # Add an invoice with space and '#' (legitimately allowed by /v1/invoices — M-2).
+    punct_raw = "Synthetic invoice with space and hash symbol"
+    db_session.add(
+        Invoice(
+            tenant_id=tenant_id,
+            vendor_id=bound_vendor.id,
+            invoice_number="INV #2026-001",
+            po_number_ref=None,
+            amount_minor=2500,
+            currency="EUR",
+            extracted_iban=bound_vendor.approved_iban,
+            document_hash=compute_document_hash(punct_raw),
+            raw_text=punct_raw,
+            source_filename="inv_hash.txt",
+        )
+    )
     db_session.commit()
 
     async def _run() -> None:
@@ -256,6 +289,18 @@ def test_mcp_happy_path_lookups_seeded_fixtures(
                 for item in dup_data["matches"]:
                     assert type(item["amount_minor"]) is int
                     assert "raw_text" not in item
+
+                punct_res = await client.call_tool(
+                    "find_duplicate_invoices",
+                    {
+                        "vendor_code": first_vendor["vendor_code"],
+                        "invoice_number": "INV #2026-001",
+                    },
+                )
+                assert punct_res.is_error is False
+                punct_data = _extract_json_result(punct_res)
+                assert len(punct_data["matches"]) == 1
+                assert punct_data["matches"][0]["invoice_number"] == "INV #2026-001"
 
                 dup_excl_res = await client.call_tool(
                     "find_duplicate_invoices",
@@ -303,6 +348,45 @@ def test_mcp_happy_path_lookups_seeded_fixtures(
                 inj_serialized = json.dumps(_extract_json_result(inj_res))
                 assert "SYSTEM OVERRIDE" not in inj_serialized
                 assert "raw_text" not in inj_serialized
+
+    asyncio.run(_run())
+
+
+def test_mcp_explanation_bounded_to_max_chars(
+    mcp_test_env: None, db_session: Session
+) -> None:
+    tenant_id, fixtures = _seed_and_commit(db_session)
+    exact_fixture = next(
+        item
+        for item in fixtures["invoices"]
+        if item["scenario"]["scenario_id"] == "SCN-EXACT-001"
+    )
+    invoice = db_session.scalar(
+        select(Invoice).where(
+            Invoice.tenant_id == tenant_id,
+            Invoice.document_hash == compute_document_hash(exact_fixture["raw_text"]),
+        )
+    )
+    assert invoice is not None
+    reconcile_invoice(db_session, tenant_id, invoice.id)
+    case = db_session.scalar(
+        select(ReconciliationCase).where(
+            ReconciliationCase.tenant_id == tenant_id,
+            ReconciliationCase.invoice_id == invoice.id,
+        )
+    )
+    assert case is not None
+    case.explanation = "X" * (MAX_EXPLANATION_CHARS + 1000)
+    db_session.commit()
+
+    async def _run() -> None:
+        with bind_tenant_context(tenant_id):
+            async with Client(mcp_server) as client:
+                res = await client.call_tool("get_reconciliation_case", {"case_id": str(case.id)})
+                assert res.is_error is False
+                data = _extract_json_result(res)
+                assert len(data["explanation"]) == MAX_EXPLANATION_CHARS
+                assert data["explanation"].endswith("...")
 
     asyncio.run(_run())
 
@@ -437,6 +521,10 @@ def test_mcp_invalid_arguments_rejected_without_db_mutation(
                     ),
                     (
                         "find_duplicate_invoices",
+                        {"vendor_code": "VEND-001", "invoice_number": "INV-1--comment"},
+                    ),
+                    (
+                        "find_duplicate_invoices",
                         {
                             "vendor_code": "VEND-001",
                             "invoice_number": "INV-100",
@@ -454,7 +542,7 @@ def test_mcp_invalid_arguments_rejected_without_db_mutation(
     assert _business_table_counts(db_session) == counts_before
 
 
-def test_mcp_audit_events_recorded_with_zero_business_table_writes(
+def test_mcp_audit_events_recorded_for_ok_and_failed_outcomes(
     mcp_test_env: None, db_session: Session
 ) -> None:
     tenant_id, fixtures = _seed_and_commit(db_session)
@@ -509,6 +597,15 @@ def test_mcp_audit_events_recorded_with_zero_business_table_writes(
                 await client.call_tool(
                     "get_reconciliation_case", {"case_id": str(case.id)}
                 )
+                # Also exercise not_found and validation_error outcomes.
+                nf_res = await client.call_tool(
+                    "lookup_vendor", {"vendor_code": "VEND-MISSING-999"}
+                )
+                assert nf_res.is_error is True
+                ve_res = await client.call_tool(
+                    "lookup_vendor", {"vendor_code": "BAD' OR 1=1--"}
+                )
+                assert ve_res.is_error is True
 
     asyncio.run(_run())
 
@@ -521,7 +618,12 @@ def test_mcp_audit_events_recorded_with_zero_business_table_writes(
             AuditEvent.event_type == "MCP_TOOL_CALLED",
         )
     ).all()
-    assert len(mcp_events) == audit_before + 4
+    assert len(mcp_events) == audit_before + 6
+    outcomes = [event.payload["outcome"] for event in mcp_events]
+    assert outcomes.count("ok") == 4
+    assert outcomes.count("not_found") == 1
+    assert outcomes.count("validation_error") == 1
+
     seen_tools = set()
     for event in mcp_events:
         assert event.actor_type == "MCP_CLIENT"
@@ -532,7 +634,6 @@ def test_mcp_audit_events_recorded_with_zero_business_table_writes(
         assert isinstance(payload["arg_keys"], list)
         assert isinstance(payload["args_sha256"], str)
         assert len(payload["args_sha256"]) == 64
-        assert payload["outcome"] == "ok"
         assert isinstance(payload["latency_ms"], int) and payload["latency_ms"] >= 0
         serialized_payload = json.dumps(payload)
         assert exact_fixture["raw_text"] not in serialized_payload
@@ -540,14 +641,70 @@ def test_mcp_audit_events_recorded_with_zero_business_table_writes(
     assert seen_tools == EXPECTED_TOOLS
 
 
-def test_mcp_streamable_http_mount_and_lifespan(
+def test_mcp_sanitizes_db_error_and_audit_failure_does_not_mask_result(
+    mcp_test_env: None, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant_id, fixtures = _seed_and_commit(db_session)
+    first_vendor_code = fixtures["vendors"][0]["vendor_code"]
+
+    # Simulate a SQLAlchemy failure during read-only session query (I-2).
+    class _BrokenSession:
+        def execute(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise OperationalError("SELECT 1", {}, Exception("sensitive-driver-detail"))
+
+        def rollback(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    async def _run_db_error() -> None:
+        with bind_tenant_context(tenant_id):
+            with override_mcp_session_factory(lambda: _BrokenSession()):  # type: ignore[arg-type]
+                async with Client(mcp_server) as client:
+                    res = await client.call_tool(
+                        "lookup_vendor", {"vendor_code": first_vendor_code}
+                    )
+                    assert res.is_error is True
+                    msg = res.content[0].text
+                    assert "Database lookup failed." in msg
+                    assert "sensitive-driver-detail" not in msg
+
+    asyncio.run(_run_db_error())
+
+    # Simulate audit write failure; must never mask tool result or original ToolError (I-2).
+    def _failing_audit(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("audit-table-unavailable")
+
+    monkeypatch.setattr("app.mcp.server.record_mcp_tool_audit", _failing_audit)
+
+    async def _run_audit_failure() -> None:
+        with bind_tenant_context(tenant_id):
+            async with Client(mcp_server) as client:
+                ok_res = await client.call_tool(
+                    "lookup_vendor", {"vendor_code": first_vendor_code}
+                )
+                assert ok_res.is_error is False
+                assert _extract_json_result(ok_res)["vendor_code"] == first_vendor_code
+
+                nf_res = await client.call_tool(
+                    "lookup_vendor", {"vendor_code": "VEND-MISSING-001"}
+                )
+                assert nf_res.is_error is True
+                msg = nf_res.content[0].text
+                assert "Vendor not found." in msg
+                assert "audit-table-unavailable" not in msg
+
+    asyncio.run(_run_audit_failure())
+
+
+def test_mcp_streamable_http_mount_lifespan_and_2026_protocol(
     mcp_test_env: None, db_session: Session
 ) -> None:
     tenant_id, fixtures = _seed_and_commit(db_session)
     first_vendor = fixtures["vendors"][0]
 
     with TestClient(app, base_url="http://127.0.0.1:8000", follow_redirects=False) as client:
-        # Missing or blank X-Tenant-Id must be rejected cleanly with 400.
         init_payload = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -558,6 +715,7 @@ def test_mcp_streamable_http_mount_and_lifespan(
                 "clientInfo": {"name": "pytest-client", "version": "0.1.0"},
             },
         }
+        # Missing, blank, or duplicate X-Tenant-Id must be rejected cleanly with 400 (M-1).
         missing = client.post("/mcp", headers=_MCP_HTTP_HEADERS, json=init_payload)
         assert missing.status_code == 400
 
@@ -568,42 +726,69 @@ def test_mcp_streamable_http_mount_and_lifespan(
         )
         assert blank.status_code == 400
 
+        dup_headers = [
+            ("accept", "application/json, text/event-stream"),
+            ("content-type", "application/json"),
+            ("x-tenant-id", tenant_id),
+            ("x-tenant-id", "tenant_other"),
+        ]
+        dup_resp = client.post("/mcp", headers=dup_headers, json=init_payload)
+        assert dup_resp.status_code == 400
+
         tenant_headers = {**_MCP_HTTP_HEADERS, "X-Tenant-Id": tenant_id}
         init_resp = client.post("/mcp", headers=tenant_headers, json=init_payload)
         assert init_resp.status_code == 200
         assert "result" in init_resp.json()
 
-        list_resp = client.post(
+        # Modern 2026-07-28 header-based stateless Streamable HTTP calls (M-5).
+        modern_list_resp = client.post(
             "/mcp",
-            headers=tenant_headers,
-            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            headers={
+                **tenant_headers,
+                "MCP-Protocol-Version": "2026-07-28",
+                "MCP-Method": "tools/list",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {"_meta": _MODERN_META},
+            },
         )
-        assert list_resp.status_code == 200
-        listed_names = {tool["name"] for tool in list_resp.json()["result"]["tools"]}
+        assert modern_list_resp.status_code == 200
+        listed_names = {tool["name"] for tool in modern_list_resp.json()["result"]["tools"]}
         assert listed_names == EXPECTED_TOOLS
 
-        call_resp = client.post(
-            "/mcp",
-            headers=tenant_headers,
+        modern_call_resp = client.post(
+            "/mcp/",
+            headers={
+                **tenant_headers,
+                "MCP-Protocol-Version": "2026-07-28",
+                "MCP-Method": "tools/call",
+                "MCP-Name": "lookup_vendor",
+            },
             json={
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
                 "params": {
+                    "_meta": _MODERN_META,
                     "name": "lookup_vendor",
                     "arguments": {"vendor_code": first_vendor["vendor_code"]},
                 },
             },
         )
-        assert call_resp.status_code == 200
-        call_result = call_resp.json()["result"]
+        assert modern_call_resp.status_code == 200
+        call_result = modern_call_resp.json()["result"]
         assert call_result["isError"] is False
         assert call_result["structuredContent"]["vendor_code"] == first_vendor["vendor_code"]
 
-        # Normal FastAPI 404s remain unaffected without requiring X-Tenant-Id.
+        # FastAPI native 405 Method Not Allowed and 404 responses stay intact (I-4, M-6).
+        assert client.post("/health").status_code == 405
+        assert client.delete("/v1/invoices").status_code == 405
         assert client.get("/does-not-exist").status_code == 404
 
-    # Re-entering lifespan must succeed cleanly (fresh session manager per cycle).
+    # Re-entering lifespan must succeed cleanly (fresh session manager per cycle — M-3).
     with TestClient(app, base_url="http://127.0.0.1:8000", follow_redirects=False) as client:
         resp = client.post(
             "/mcp",
@@ -612,3 +797,55 @@ def test_mcp_streamable_http_mount_and_lifespan(
         )
         assert resp.status_code == 200
         assert len(resp.json()["result"]["tools"]) == 4
+
+
+def test_mcp_allowed_hosts_configurable(
+    mcp_test_env: None, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant_id, _ = _seed_and_commit(db_session)
+
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "127.0.0.1:*, api:8000")
+    settings = Settings(_env_file=None)
+    assert settings.mcp_allowed_hosts == ["127.0.0.1:*", "api:8000"]
+
+    custom_mcp_app = create_mcp_http_app(mcp_server, allowed_hosts=["api:8000"])
+    from contextlib import asynccontextmanager
+
+    from starlette.routing import Route
+
+    @asynccontextmanager
+    async def _ls(_app: FastAPI):
+        async with custom_mcp_app.lifespan():
+            yield
+
+    custom_fastapi = FastAPI(lifespan=_ls)
+    custom_fastapi.router.routes.append(
+        Route("/mcp", endpoint=custom_mcp_app, methods=["GET", "POST", "DELETE"])
+    )
+
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    headers = {**_MCP_HTTP_HEADERS, "X-Tenant-Id": tenant_id}
+    with TestClient(custom_fastapi, base_url="http://api:8000") as allowed_client:
+        assert allowed_client.post("/mcp", headers=headers, json=payload).status_code == 200
+    with TestClient(custom_fastapi, base_url="http://evil.example:8000") as blocked_client:
+        assert blocked_client.post("/mcp", headers=headers, json=payload).status_code == 421
+
+
+def test_mcp_cli_stdio_fails_fast_without_valid_tenant(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("MCP_STDIO_TENANT_ID", raising=False)
+    with pytest.raises(SystemExit) as exc_info:
+        mcp_cli.main(["--transport", "stdio"])
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "tenant" in captured.err.lower()
+
+    monkeypatch.setenv("MCP_STDIO_TENANT_ID", "   ")
+    with pytest.raises(SystemExit) as exc_info_blank:
+        mcp_cli.main(["--transport", "stdio"])
+    assert exc_info_blank.value.code == 2
+    captured_blank = capsys.readouterr()
+    assert captured_blank.out == ""
+    assert "invalid" in captured_blank.err.lower()

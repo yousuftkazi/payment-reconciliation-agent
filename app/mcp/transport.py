@@ -1,18 +1,26 @@
 """Stateless Streamable HTTP transport and tenant-binding ASGI middleware for MCP."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from mcp.server import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.core.config import get_settings
 from app.mcp.context import current_tenant_id, validate_tenant_id
 from app.mcp.server import mcp_server
+
+_DEFAULT_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
 
 class MCPTenantBindingMiddleware:
     """Bind validated X-Tenant-Id header to current_tenant_id for /mcp requests.
 
     Security note: Phase 7 authentication middleware will replace the
-    X-Tenant-Id header check with verified JWT/bearer token claims.
+    X-Tenant-Id header check with verified JWT/bearer token claims and unify
+    401/403 status codes across /v1/* and /mcp.
     """
 
     def __init__(
@@ -21,23 +29,45 @@ class MCPTenantBindingMiddleware:
         *,
         streamable_http_path: str = "/mcp",
         host: str = "127.0.0.1",
+        allowed_hosts: list[str] | None = None,
     ) -> None:
         self._server = server
         self._streamable_http_path = streamable_http_path
         self._host = host
+        if allowed_hosts is not None:
+            self._allowed_hosts = list(allowed_hosts)
+        else:
+            configured = list(get_settings().mcp_allowed_hosts)
+            if host not in _DEFAULT_LOCAL_HOSTS:
+                pattern = f"{host}:*" if ":" not in host else host
+                if pattern not in configured:
+                    configured.append(pattern)
+            self._allowed_hosts = configured
         self._inner_app: ASGIApp = self._build_inner_app()
 
     def _build_inner_app(self) -> ASGIApp:
+        transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=self._allowed_hosts,
+        )
         return self._server.streamable_http_app(
             streamable_http_path=self._streamable_http_path,
             stateless_http=True,
             json_response=True,
             host=self._host,
+            transport_security=transport_security,
         )
 
     def refresh_http_app(self) -> None:
         """Rebuild the inner Starlette app so each lifespan gets a fresh session manager."""
         self._inner_app = self._build_inner_app()
+
+    @asynccontextmanager
+    async def lifespan(self) -> AsyncIterator[None]:
+        """Refresh the HTTP app and run its StreamableHTTP session manager."""
+        self.refresh_http_app()
+        async with self._server.session_manager.run():
+            yield
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -45,17 +75,24 @@ class MCPTenantBindingMiddleware:
             return
 
         path = scope.get("path", "")
-        if path not in (self._streamable_http_path, f"{self._streamable_http_path}/"):
+        trailing_slash_path = f"{self._streamable_http_path}/"
+        if path not in (self._streamable_http_path, trailing_slash_path):
             await self._inner_app(scope, receive, send)
             return
 
-        raw_tenant_id: str | None = None
-        for header_name, header_value in scope.get("headers", []):
-            if header_name.lower() == b"x-tenant-id":
-                raw_tenant_id = header_value.decode("latin-1")
-                break
-
-        if raw_tenant_id is None:
+        tenant_headers = [
+            header_value.decode("latin-1")
+            for header_name, header_value in scope.get("headers", [])
+            if header_name.lower() == b"x-tenant-id"
+        ]
+        if len(tenant_headers) > 1:
+            response = JSONResponse(
+                status_code=400,
+                content={"detail": "Multiple X-Tenant-Id headers are not allowed."},
+            )
+            await response(scope, receive, send)
+            return
+        if len(tenant_headers) == 0:
             response = JSONResponse(
                 status_code=400,
                 content={"detail": "Valid X-Tenant-Id header is required for MCP requests."},
@@ -64,7 +101,7 @@ class MCPTenantBindingMiddleware:
             return
 
         try:
-            tenant_id = validate_tenant_id(raw_tenant_id)
+            tenant_id = validate_tenant_id(tenant_headers[0])
         except ValueError:
             response = JSONResponse(
                 status_code=400,
@@ -73,9 +110,13 @@ class MCPTenantBindingMiddleware:
             await response(scope, receive, send)
             return
 
+        forward_scope = scope
+        if path == trailing_slash_path:
+            forward_scope = {**scope, "path": self._streamable_http_path}
+
         token = current_tenant_id.set(tenant_id)
         try:
-            await self._inner_app(scope, receive, send)
+            await self._inner_app(forward_scope, receive, send)
         finally:
             current_tenant_id.reset(token)
 
@@ -85,10 +126,12 @@ def create_mcp_http_app(
     *,
     streamable_http_path: str = "/mcp",
     host: str = "127.0.0.1",
+    allowed_hosts: list[str] | None = None,
 ) -> MCPTenantBindingMiddleware:
     """Create the stateless Streamable HTTP MCP ASGI app with tenant binding."""
     return MCPTenantBindingMiddleware(
         server,
         streamable_http_path=streamable_http_path,
         host=host,
+        allowed_hosts=allowed_hosts,
     )

@@ -26,7 +26,9 @@ def record_mcp_tool_audit(
     Only argument keys and a SHA-256 digest of the canonicalized arguments are
     stored — raw argument values, secrets, and invoice bodies are never logged.
     """
-    canonical_args = json.dumps(sanitized_args, sort_keys=True, separators=(",", ":"))
+    canonical_args = json.dumps(
+        sanitized_args, sort_keys=True, separators=(",", ":"), default=str
+    )
     args_sha256 = hashlib.sha256(canonical_args.encode("utf-8")).hexdigest()
     arg_keys = sorted(sanitized_args.keys())
     resolved_entity_id = entity_id or uuid.uuid5(uuid.NAMESPACE_URL, f"mcp-tool:{tool_name}")
