@@ -1,0 +1,46 @@
+import re
+from typing import Annotated
+
+from fastapi import Header, HTTPException
+
+_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+
+
+def get_tenant_id(
+    x_tenant_id: Annotated[str, Header(alias="X-Tenant-Id")],
+) -> str:
+    """Extract and validate tenant_id from the X-Tenant-Id header.
+
+    Security note: Phase 7 authentication middleware will replace this header
+    dependency with verified JWT/token claims; callers must never pass
+    ``tenant_id`` inside request JSON bodies.
+    """
+    normalized = x_tenant_id.strip()
+    if not _TENANT_ID_RE.match(normalized):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "X-Tenant-Id header must be 1-64 characters matching [A-Za-z0-9._:-]."
+            ),
+        )
+    return normalized
+
+
+def get_idempotency_key(
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
+) -> str:
+    """Extract and validate the required Idempotency-Key header."""
+    normalized = idempotency_key.strip()
+    if (
+        not normalized
+        or len(normalized) > 128
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in normalized)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Idempotency-Key header must be 1-128 printable characters "
+                "without ASCII control characters."
+            ),
+        )
+    return normalized

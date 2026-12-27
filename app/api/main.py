@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.routes import cases, invoices
 from app.db.session import get_db
 
 
@@ -16,6 +17,8 @@ class HealthResponse(BaseModel):
 
 
 app = FastAPI(title="Payment & Invoice Reconciliation Agent", version="0.1.0")
+app.include_router(invoices.router)
+app.include_router(cases.router)
 
 
 @app.get(

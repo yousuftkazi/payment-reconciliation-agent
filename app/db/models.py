@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKeyConstraint,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -20,11 +21,18 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
-from app.db.enums import ReconciliationStatus
+from app.db.enums import IdempotencyStatus, ReconciliationStatus
 
 reconciliation_status_enum = PG_ENUM(
     ReconciliationStatus,
     name="reconciliation_status",
+    create_type=False,
+    values_callable=lambda enum_cls: [member.value for member in enum_cls],
+)
+
+idempotency_status_enum = PG_ENUM(
+    IdempotencyStatus,
+    name="idempotency_status",
     create_type=False,
     values_callable=lambda enum_cls: [member.value for member in enum_cls],
 )
@@ -273,4 +281,54 @@ class AuditEvent(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class IdempotencyKey(Base):
+    """Stores atomic idempotency claims and replayable HTTP responses per tenant/endpoint."""
+
+    __tablename__ = "idempotency_keys"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "endpoint",
+            "idempotency_key",
+            name="uq_idempotency_keys_tenant_endpoint_key",
+        ),
+        CheckConstraint(
+            "char_length(request_fingerprint) = 64",
+            name="request_fingerprint_sha256_len",
+        ),
+        CheckConstraint(
+            "response_status_code IS NULL OR "
+            "(response_status_code >= 100 AND response_status_code < 600)",
+            name="response_status_code_http",
+        ),
+        CheckConstraint(
+            "status != 'COMPLETED' OR "
+            "(response_status_code IS NOT NULL AND response_body IS NOT NULL)",
+            name="completed_has_response",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    endpoint: Mapped[str] = mapped_column(String(128), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[IdempotencyStatus] = mapped_column(
+        idempotency_status_enum,
+        nullable=False,
+        default=IdempotencyStatus.IN_PROGRESS,
+        server_default=text(f"'{IdempotencyStatus.IN_PROGRESS.value}'"),
+    )
+    response_status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    response_body: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
     )

@@ -133,12 +133,15 @@ def reconcile_invoice(
     *,
     approval_threshold_minor: int | None = None,
     approval_threshold_currency: str | None = None,
+    commit: bool = True,
 ) -> ReconciliationDecision:
     """Evaluate and durably persist a reconciliation decision in one transaction.
 
-    Transaction contract: This function owns the commit boundary — it explicitly
-    commits on success and rolls back on any error, even if a prior SELECT on
-    ``session`` triggered SQLAlchemy 2.x autobegin.
+    Transaction contract: When ``commit=True`` (default), this function owns the
+    commit boundary — it explicitly commits on success and rolls back on any
+    error, even if a prior SELECT on ``session`` triggered SQLAlchemy 2.x
+    autobegin. When ``commit=False``, it only flushes so callers (such as
+    atomic HTTP ingestion) can commit or roll back everything together.
 
     Security contract: ``approval_threshold_minor`` and ``approval_threshold_currency``
     are internal/test-only overrides. Phase 3+ HTTP endpoints, MCP tools, and LLM
@@ -194,22 +197,28 @@ def reconcile_invoice(
 
         vendor: Vendor | None = None
         if invoice.vendor_id is not None:
+            # Lock vendor row to serialize concurrent duplicate-invoice checks per vendor.
             vendor = session.scalar(
-                select(Vendor).where(
+                select(Vendor)
+                .where(
                     Vendor.tenant_id == normalized_tenant_id,
                     Vendor.id == invoice.vendor_id,
                 )
+                .with_for_update()
             )
 
         po: PurchaseOrder | None = None
         po_ref = invoice.po_number_ref.strip() if invoice.po_number_ref else ""
         if vendor is not None and po_ref:
+            # Lock PO row to serialize concurrent PO double-consumption checks.
             po = session.scalar(
-                select(PurchaseOrder).where(
+                select(PurchaseOrder)
+                .where(
                     PurchaseOrder.tenant_id == normalized_tenant_id,
                     PurchaseOrder.vendor_id == vendor.id,
                     PurchaseOrder.po_number == po_ref,
                 )
+                .with_for_update()
             )
 
         duplicate_invoice_id = _find_prior_duplicate_invoice_id(
@@ -307,9 +316,13 @@ def reconcile_invoice(
                 payload=audit_payload,
             )
         )
-        session.commit()
+        if commit:
+            session.commit()
+        else:
+            session.flush()
     except Exception:
-        session.rollback()
+        if commit:
+            session.rollback()
         raise
 
     return decision
