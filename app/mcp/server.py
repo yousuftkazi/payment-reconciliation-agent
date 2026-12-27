@@ -26,7 +26,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import AuditEvent, Invoice, PurchaseOrder, ReconciliationCase, Vendor
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, set_tenant_context
 from app.mcp.audit import record_mcp_tool_audit
 from app.mcp.context import require_tenant_id
 from app.mcp.schemas import (
@@ -79,13 +79,18 @@ def override_mcp_session_factory(factory: sessionmaker[Session]) -> Iterator[Non
 
 
 @contextmanager
-def _read_only_session() -> Iterator[Session]:
-    """Open a PostgreSQL read-only transaction for strictly SELECT-only queries."""
+def _read_only_session(tenant_id: str) -> Iterator[Session]:
+    """Open a PostgreSQL read-only transaction with transaction-local RLS tenant context."""
     session = get_mcp_session_factory()()
     try:
+        # SET TRANSACTION READ ONLY must be the first statement in the transaction,
+        # followed immediately by set_tenant_context (set_config is read-only safe).
         session.execute(text("SET TRANSACTION READ ONLY"))
+        set_tenant_context(session, tenant_id)
         yield session
     finally:
+        if hasattr(session, "info"):
+            session.info.pop("tenant_id", None)
         session.rollback()
         session.close()
 
@@ -193,7 +198,7 @@ def lookup_vendor(vendor_code: str) -> VendorLookupResult:
             vendor_code, field_name="vendor_code", max_length=64
         )
         sanitized_args = {"vendor_code": normalized_code}
-        with _read_only_session() as session:
+        with _read_only_session(tenant_id) as session:
             vendor = session.execute(
                 select(Vendor).where(
                     Vendor.tenant_id == tenant_id,
@@ -250,7 +255,7 @@ def lookup_purchase_order(po_number: str) -> PurchaseOrderLookupResult:
     try:
         normalized_po = _validate_identifier(po_number, field_name="po_number", max_length=64)
         sanitized_args = {"po_number": normalized_po}
-        with _read_only_session() as session:
+        with _read_only_session(tenant_id) as session:
             row = session.execute(
                 select(PurchaseOrder, Vendor.vendor_code)
                 .join(
@@ -338,7 +343,7 @@ def find_duplicate_invoices(
             "invoice_number": normalized_invoice_number,
             "exclude_invoice_id": str(exclude_uuid) if exclude_uuid is not None else None,
         }
-        with _read_only_session() as session:
+        with _read_only_session(tenant_id) as session:
             vendor_id = session.execute(
                 select(Vendor.id).where(
                     Vendor.tenant_id == tenant_id,
@@ -435,7 +440,7 @@ def get_reconciliation_case(case_id: str) -> ReconciliationCaseLookupResult:
     try:
         case_uuid = _validate_uuid(case_id, field_name="case_id")
         sanitized_args = {"case_id": str(case_uuid)}
-        with _read_only_session() as session:
+        with _read_only_session(tenant_id) as session:
             case = session.execute(
                 select(ReconciliationCase).where(
                     ReconciliationCase.tenant_id == tenant_id,

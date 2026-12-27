@@ -29,6 +29,7 @@ from app.rules.engine import ENGINE_VERSION
 from app.rules.schemas import ActorContext, CaseDecisionRequest
 from app.rules.service import ImmutableCaseDecisionError, reconcile_invoice
 from scripts.seed_synthetic import load_fixtures, seed_database
+from tests.auth_helpers import make_auth_headers
 
 
 @pytest.fixture()
@@ -100,12 +101,13 @@ def _seed_and_reconcile_all(
 def _human_headers(
     tenant_id: str, idempotency_key: str, actor_id: str = "reviewer.alice"
 ) -> dict[str, str]:
-    return {
-        "X-Tenant-Id": tenant_id,
-        "X-Actor-Type": "HUMAN",
-        "X-Actor-Id": actor_id,
-        "Idempotency-Key": idempotency_key,
-    }
+    return make_auth_headers(
+        tenant_id,
+        sub=actor_id,
+        actor_type="HUMAN",
+        roles=("reviewer", "case_reader"),
+        idempotency_key=idempotency_key,
+    )
 
 
 def _snapshot_financial_tables(session: Session) -> dict[str, list[tuple[Any, ...]]]:
@@ -219,7 +221,7 @@ def test_non_human_actors_blocked_in_http_and_service_layer(
     _, case = by_scenario["SCN-AMT-001"]
 
     # Direct Python calls outside FastAPI must fail closed.
-    for actor_type in ("AGENT", "SYSTEM"):
+    for actor_type in ("AGENT", "SYSTEM", "SERVICE"):
         with pytest.raises(ApprovalAuthorizationError):
             submit_case_decision(
                 db_session,
@@ -232,17 +234,19 @@ def test_non_human_actors_blocked_in_http_and_service_layer(
                 CaseDecisionRequest(decision="APPROVED", reason="Attempting self-approval"),
             )
 
-    # HTTP calls with AGENT / SYSTEM return 403 and do NOT burn the idempotency key.
+    # HTTP calls with AGENT / SERVICE JWTs (even WITH reviewer role!) return 403
+    # and do NOT burn the idempotency key.
     shared_key = "shared-key-not-poisoned"
-    for actor_type in ("AGENT", "SYSTEM"):
+    for actor_type in ("AGENT", "SERVICE"):
         resp = api_client.post(
             f"/v1/reconciliation-cases/{case.id}/decision",
-            headers={
-                "X-Tenant-Id": tenant_id,
-                "X-Actor-Type": actor_type,
-                "X-Actor-Id": f"{actor_type.lower()}_worker",
-                "Idempotency-Key": shared_key,
-            },
+            headers=make_auth_headers(
+                tenant_id,
+                sub=f"{actor_type.lower()}_worker",
+                actor_type=actor_type,  # type: ignore[arg-type]
+                roles=("reviewer",),
+                idempotency_key=shared_key,
+            ),
             json={"decision": "APPROVED", "reason": "Automated self-approval attempt."},
         )
         assert resp.status_code == 403
@@ -305,16 +309,20 @@ def test_invalid_decision_payload_and_body_spoofing_rejected(
         )
         assert resp.status_code == 422, f"Expected 422 for payload {payload}"
 
-    # Missing required headers.
-    for drop_header in ("X-Tenant-Id", "X-Actor-Type", "X-Actor-Id", "Idempotency-Key"):
-        headers = _human_headers(tenant_id, f"missing-{drop_header}")
-        headers.pop(drop_header)
-        resp = api_client.post(
-            url,
-            headers=headers,
-            json={"decision": "APPROVED", "reason": "Valid reason text."},
-        )
-        assert resp.status_code == 422, f"Expected 422 when missing {drop_header}"
+    # Missing Authorization -> 401; missing Idempotency-Key -> 422.
+    no_auth = api_client.post(
+        url,
+        headers={"Idempotency-Key": "missing-auth"},
+        json={"decision": "APPROVED", "reason": "Valid reason text."},
+    )
+    assert no_auth.status_code == 401
+
+    no_idem = api_client.post(
+        url,
+        headers=make_auth_headers(tenant_id, actor_type="HUMAN", roles=("reviewer",)),
+        json={"decision": "APPROVED", "reason": "Valid reason text."},
+    )
+    assert no_idem.status_code == 422
 
 
 def test_immutability_and_invalid_state_transitions(
@@ -563,7 +571,7 @@ def test_pending_review_queue_fifo_scoping_and_pagination(
 
     page_1 = api_client.get(
         "/v1/reconciliation-cases/pending?limit=3&offset=0",
-        headers={"X-Tenant-Id": tenant_a},
+        headers=make_auth_headers(tenant_a, roles=("reviewer",)),
     )
     assert page_1.status_code == 200
     body_1 = page_1.json()
@@ -578,7 +586,7 @@ def test_pending_review_queue_fifo_scoping_and_pagination(
 
     page_all = api_client.get(
         "/v1/reconciliation-cases/pending?limit=20&offset=0",
-        headers={"X-Tenant-Id": tenant_a},
+        headers=make_auth_headers(tenant_a, roles=("reviewer",)),
     )
     assert page_all.status_code == 200
     all_ids = [item["case_id"] for item in page_all.json()["items"]]
@@ -590,7 +598,7 @@ def test_pending_review_queue_fifo_scoping_and_pagination(
     # Optional reason_code filter on /pending narrows results accurately (M-3).
     filtered = api_client.get(
         "/v1/reconciliation-cases/pending?reason_code=IBAN_MISMATCH",
-        headers={"X-Tenant-Id": tenant_a},
+        headers=make_auth_headers(tenant_a, roles=("reviewer",)),
     )
     assert filtered.status_code == 200
     filtered_body = filtered.json()
@@ -737,7 +745,7 @@ def test_exception_status_transition_and_audit_trail_provenance(
 
     detail = api_client.get(
         f"/v1/reconciliation-cases/{case.id}",
-        headers={"X-Tenant-Id": tenant_id},
+        headers=make_auth_headers(tenant_id, roles=("reviewer",)),
     )
     assert detail.status_code == 200
     events = detail.json()["audit_events"]

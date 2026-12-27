@@ -45,8 +45,6 @@ def main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
     args = parser.parse_args(argv)
     if args.transport == "stdio":
-        # Never write logs or banners to stdout when running over stdio transport.
-        logging.basicConfig(stream=sys.stderr, level=logging.INFO, force=True)
         raw_tenant_id = (
             args.tenant_id if args.tenant_id is not None else os.getenv("MCP_STDIO_TENANT_ID")
         )
@@ -56,6 +54,8 @@ def main(argv: list[str] | None = None) -> None:
             tenant_id = validate_tenant_id(raw_tenant_id)
         except ValueError as exc:
             parser.error(f"Invalid tenant_id for stdio mode: {exc}")
+        # Never write logs or banners to stdout when running over stdio transport.
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, force=True)
         with bind_tenant_context(tenant_id):
             mcp_server.run(transport="stdio")
         return

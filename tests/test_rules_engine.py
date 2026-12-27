@@ -429,5 +429,5 @@ def test_suspicious_instructions_flag_blocks_exact_match() -> None:
         evaluated_at=FIXED_TIME,
     )
     assert decision.status == DecisionStatus.PENDING_APPROVAL
-    assert decision.rule_id == RuleId.RULE_SUSPICIOUS_DOCUMENT_INSTRUCTIONS
-    assert decision.reason_code == ReasonCode.SUSPICIOUS_INSTRUCTIONS_DETECTED
+    assert decision.rule_id == RuleId.RULE_PROMPT_INJECTION_DETECTED
+    assert decision.reason_code == ReasonCode.PROMPT_INJECTION_DETECTED

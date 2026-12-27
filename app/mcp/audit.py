@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import AuditEvent
+from app.db.session import set_tenant_context
 
 
 def record_mcp_tool_audit(
@@ -35,6 +36,7 @@ def record_mcp_tool_audit(
 
     session = session_factory()
     try:
+        set_tenant_context(session, tenant_id)
         event = AuditEvent(
             tenant_id=tenant_id,
             entity_type="mcp_tool",
@@ -58,4 +60,5 @@ def record_mcp_tool_audit(
         session.rollback()
         raise
     finally:
+        session.info.pop("tenant_id", None)
         session.close()
