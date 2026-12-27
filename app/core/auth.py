@@ -124,10 +124,12 @@ def verify_access_token(
             algorithms=[cfg.jwt_algorithm],
             issuer=cfg.jwt_issuer,
             audience=cfg.jwt_audience,
+            leeway=0,
             options={
-                "require": ["exp", "iss", "aud", "sub"],
+                "require": ["exp", "iss", "aud", "sub", "tenant_id", "actor_type", "roles"],
                 "verify_signature": True,
                 "verify_exp": True,
+                "verify_nbf": True,
                 "verify_iss": True,
                 "verify_aud": True,
             },

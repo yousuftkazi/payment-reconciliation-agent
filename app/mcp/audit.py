@@ -21,6 +21,8 @@ def record_mcp_tool_audit(
     latency_ms: int,
     result_count: int | None = None,
     entity_id: uuid.UUID | None = None,
+    actor_type: str = "MCP_CLIENT",
+    actor_id: str = "mcp_read_only_server",
 ) -> None:
     """Append an MCP_TOOL_CALLED audit event in a short dedicated transaction.
 
@@ -42,8 +44,8 @@ def record_mcp_tool_audit(
             entity_type="mcp_tool",
             entity_id=resolved_entity_id,
             event_type="MCP_TOOL_CALLED",
-            actor_type="MCP_CLIENT",
-            actor_id="mcp_read_only_server",
+            actor_type=actor_type,
+            actor_id=actor_id,
             document_hash=None,
             payload={
                 "tool_name": tool_name,

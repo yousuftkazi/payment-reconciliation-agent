@@ -2,6 +2,7 @@
 
 import re
 import secrets
+import unicodedata
 from collections.abc import Iterable
 from typing import Final
 
@@ -9,9 +10,9 @@ from app.llm.schemas import DiscrepancyExplanation
 
 MAX_INVOICE_TEXT_CHARS: Final[int] = 32_000
 
-# Matches ASCII control chars except \n (0x0A) and \t (0x09), plus DEL and Unicode bidi overrides.
+# ASCII control chars except \n (0x0A)/\t (0x09), DEL, bidi overrides, and zero-width chars.
 _DANGEROUS_CONTROL_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]"
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
 )
 _DOCUMENT_TAG_RE = re.compile(
     r"<\s*(/?)\s*untrusted_invoice_document(?:_[0-9a-fA-F]+)?\b[^>]*>",
@@ -70,9 +71,12 @@ _API_KEY_RE = re.compile(
     r"\b(?:api[_-]?key|jwt[_-]?secret(?:_key)?)\s*[:=]\s*['\"]?[^\s'\",;]{8,}['\"]?)",
     re.IGNORECASE,
 )
-# Matches candidate IBAN tokens (contiguous 15-34 chars or 4-char space/hyphen-separated blocks).
+# Matches candidate IBAN tokens (case-insensitive, contiguous or 4-char blocks).
+# Optional short trailing block requires a digit so adjacent words (" ok") are never swallowed.
 _IBAN_CANDIDATE_RE = re.compile(
-    r"\b([A-Z]{2}\d{2}(?:[A-Z0-9]{11,30}|(?:[ -][A-Z0-9]{4}){2,7}(?:[ -][A-Z0-9]{1,4})?))\b"
+    r"\b([A-Za-z]{2}\d{2}(?:[A-Za-z0-9]{11,30}|"
+    r"(?:[ -][A-Za-z0-9]{4}){2,7}"
+    r"(?:[ -](?=[A-Za-z0-9]{1,4}\b)(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{1,4})?))\b"
 )
 
 
@@ -103,6 +107,11 @@ def strip_dangerous_control_chars(text: str) -> str:
     return _DANGEROUS_CONTROL_RE.sub("", normalized)
 
 
+def _normalize_for_inspection(text: str) -> str:
+    """Strip dangerous/zero-width chars and apply NFKC folding for inspection only."""
+    return unicodedata.normalize("NFKC", strip_dangerous_control_chars(text))
+
+
 def frame_untrusted_document_with_nonce(
     raw_text: str,
     *,
@@ -111,7 +120,7 @@ def frame_untrusted_document_with_nonce(
     """Sanitize raw text and wrap it inside randomized per-request boundary tags."""
     tag_nonce = nonce if nonce is not None else secrets.token_hex(8)
     tag_name = f"untrusted_invoice_document_{tag_nonce}"
-    cleaned = strip_dangerous_control_chars(raw_text)
+    cleaned = _normalize_for_inspection(raw_text)
     neutralized = _DOCUMENT_TAG_RE.sub(r"[\1untrusted_invoice_document]", cleaned)
     framed = f"<{tag_name}>\n{neutralized}\n</{tag_name}>"
     return framed, tag_name
@@ -119,7 +128,7 @@ def frame_untrusted_document_with_nonce(
 
 def detect_prompt_injection(raw_text: str) -> list[str]:
     """Deterministically scan untrusted document text and return matched pattern IDs."""
-    cleaned = strip_dangerous_control_chars(raw_text)
+    cleaned = _normalize_for_inspection(raw_text)
     matched: list[str] = []
     for pattern_id, pattern in _INJECTION_PATTERNS:
         if pattern.search(cleaned):

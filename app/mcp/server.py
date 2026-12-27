@@ -21,14 +21,14 @@ from typing import Any
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import AuditEvent, Invoice, PurchaseOrder, ReconciliationCase, Vendor
 from app.db.session import SessionLocal, set_tenant_context
 from app.mcp.audit import record_mcp_tool_audit
-from app.mcp.context import require_tenant_id
+from app.mcp.context import get_actor_identity, require_tenant_id
 from app.mcp.schemas import (
     MAX_EXPLANATION_CHARS,
     AuditEventSummary,
@@ -83,10 +83,11 @@ def _read_only_session(tenant_id: str) -> Iterator[Session]:
     """Open a PostgreSQL read-only transaction with transaction-local RLS tenant context."""
     session = get_mcp_session_factory()()
     try:
-        # SET TRANSACTION READ ONLY must be the first statement in the transaction,
-        # followed immediately by set_tenant_context (set_config is read-only safe).
-        session.execute(text("SET TRANSACTION READ ONLY"))
+        # Store tenant_id before opening the connection with postgresql_readonly=True
+        # so psycopg starts BEGIN READ ONLY and after_begin then switches to recon_app
+        # and sets app.current_tenant_id cleanly before any query runs.
         set_tenant_context(session, tenant_id)
+        session.connection(execution_options={"postgresql_readonly": True})
         yield session
     finally:
         if hasattr(session, "info"):
@@ -106,6 +107,7 @@ def _safe_record_audit(
     entity_id: uuid.UUID | None = None,
 ) -> None:
     """Best-effort audit append that never masks the tool's return value or ToolError."""
+    actor_type, actor_id = get_actor_identity()
     try:
         record_mcp_tool_audit(
             get_mcp_session_factory(),
@@ -116,6 +118,8 @@ def _safe_record_audit(
             latency_ms=latency_ms,
             result_count=result_count,
             entity_id=entity_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
         )
     except Exception:
         logger.warning("Failed to record MCP_TOOL_CALLED audit event for %s", tool_name)

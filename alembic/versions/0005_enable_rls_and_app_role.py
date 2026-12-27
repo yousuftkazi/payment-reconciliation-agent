@@ -37,6 +37,16 @@ def upgrade() -> None:
         END $$;
         """
     )
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF current_user <> 'recon_app' THEN
+                EXECUTE format('GRANT recon_app TO %I', current_user);
+            END IF;
+        END $$;
+        """
+    )
     op.execute("GRANT USAGE ON SCHEMA public TO recon_app;")
 
     for table in _OPERATIONAL_TABLES:
@@ -87,6 +97,9 @@ def downgrade() -> None:
                     audit_events
                 FROM recon_app;
                 REVOKE USAGE ON SCHEMA public FROM recon_app;
+                IF current_user <> 'recon_app' THEN
+                    EXECUTE format('REVOKE recon_app FROM %I', current_user);
+                END IF;
             END IF;
         END $$;
         """

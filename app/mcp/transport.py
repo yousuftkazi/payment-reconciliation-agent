@@ -15,7 +15,7 @@ from app.core.auth import (
     verify_access_token,
 )
 from app.core.config import get_settings
-from app.mcp.context import current_tenant_id
+from app.mcp.context import current_actor_identity, current_tenant_id
 from app.mcp.server import mcp_server
 
 _DEFAULT_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
@@ -119,9 +119,11 @@ class MCPTenantBindingMiddleware:
             forward_scope = {**scope, "path": self._streamable_http_path}
 
         token_ctx = current_tenant_id.set(principal.tenant_id)
+        actor_ctx = current_actor_identity.set((principal.actor_type, principal.sub))
         try:
             await self._inner_app(forward_scope, receive, send)
         finally:
+            current_actor_identity.reset(actor_ctx)
             current_tenant_id.reset(token_ctx)
 
 

@@ -4,7 +4,7 @@ from collections.abc import Callable
 from functools import lru_cache
 from typing import Annotated
 
-from fastapi import Depends, Header, HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.core.auth import (
@@ -98,11 +98,15 @@ def get_tenant_db(
     return db
 
 
-def get_idempotency_key(
-    idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
-) -> str:
-    """Extract and validate the required Idempotency-Key header."""
-    normalized = idempotency_key.strip()
+def get_idempotency_key(request: Request) -> str:
+    """Extract and validate a single required Idempotency-Key header."""
+    values = request.headers.getlist("idempotency-key")
+    if len(values) != 1:
+        raise HTTPException(
+            status_code=422,
+            detail="Exactly one valid Idempotency-Key header is required.",
+        )
+    normalized = values[0].strip()
     if (
         not normalized
         or len(normalized) > 128

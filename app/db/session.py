@@ -46,6 +46,9 @@ def _apply_tenant_rls_on_begin(
     """
     tenant_id = session.info.get("tenant_id")
     if isinstance(tenant_id, str) and tenant_id:
+        # Drop superuser privileges inside every tenant-scoped transaction so
+        # PostgreSQL RLS policies and append-only audit_events grants are enforced.
+        connection.execute(text("SET LOCAL ROLE recon_app"))
         connection.execute(
             text("SELECT set_config('app.current_tenant_id', :tenant_id, true)"),
             {"tenant_id": tenant_id},
@@ -56,13 +59,15 @@ def set_tenant_context(session: Session, tenant_id: str) -> None:
     """Bind tenant_id for PostgreSQL RLS on the session and current transaction.
 
     Stores ``tenant_id`` in ``session.info`` so future transactions on the same
-    session automatically re-apply ``set_config('app.current_tenant_id', ..., true)``
-    via the Session-level ``after_begin`` listener, and immediately executes
-    ``set_config`` if a transaction is already active.
+    session automatically activate ``recon_app`` and apply
+    ``set_config('app.current_tenant_id', ..., true)`` via the Session-level
+    ``after_begin`` listener, and immediately applies both if a transaction is
+    already active.
     """
     normalized = _validate_rls_tenant_id(tenant_id)
     session.info["tenant_id"] = normalized
     if session.in_transaction():
+        session.execute(text("SET LOCAL ROLE recon_app"))
         session.execute(
             text("SELECT set_config('app.current_tenant_id', :tenant_id, true)"),
             {"tenant_id": normalized},

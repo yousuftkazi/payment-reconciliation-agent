@@ -650,6 +650,15 @@ def test_mcp_sanitizes_db_error_and_audit_failure_does_not_mask_result(
 
     # Simulate a SQLAlchemy failure during read-only session query (I-2).
     class _BrokenSession:
+        def __init__(self) -> None:
+            self.info: dict[str, Any] = {}
+
+        def in_transaction(self) -> bool:
+            return False
+
+        def connection(self, **_kwargs: Any) -> Any:
+            raise OperationalError("SELECT 1", {}, Exception("sensitive-driver-detail"))
+
         def execute(self, *_args: Any, **_kwargs: Any) -> Any:
             raise OperationalError("SELECT 1", {}, Exception("sensitive-driver-detail"))
 

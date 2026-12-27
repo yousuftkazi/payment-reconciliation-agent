@@ -56,7 +56,6 @@ _AUDIT_EVENT_LLM_EXPLANATION: Final[str] = "LLM_EXPLANATION_GENERATED"
 _AUDIT_EVENT_PROMPT_INJECTION: Final[str] = "PROMPT_INJECTION_DETECTED"
 _AUDIT_ACTOR_TYPE_SYSTEM: Final[str] = "SYSTEM"
 _AUDIT_ACTOR_TYPE_LLM: Final[str] = "LLM"
-_AUDIT_ACTOR_ID_INGESTION: Final[str] = "ingestion_api"
 _AUDIT_ACTOR_ID_INJECTION_GUARD: Final[str] = "prompt_injection_guard"
 ERROR_CODE_DOCUMENT_HASH_CONFLICT: Final[str] = "DOCUMENT_HASH_CONFLICT"
 
@@ -219,6 +218,7 @@ def ingest_invoice(
     """
     tenant_id = principal.tenant_id
     settings = get_settings()
+    matched_injection_patterns = detect_prompt_injection(payload.raw_text)
     # payload.raw_text is already LF-canonicalized by InvoiceIngestRequest.
     doc_hash = compute_document_hash(payload.raw_text)
     fingerprint = compute_request_fingerprint(payload.model_dump(mode="json"))
@@ -314,8 +314,8 @@ def ingest_invoice(
                 entity_type="invoice",
                 entity_id=invoice.id,
                 event_type=_AUDIT_EVENT_INVOICE_RECEIVED,
-                actor_type=_AUDIT_ACTOR_TYPE_SYSTEM,
-                actor_id=_AUDIT_ACTOR_ID_INGESTION,
+                actor_type=principal.actor_type,
+                actor_id=principal.sub,
                 document_hash=invoice.document_hash,
                 payload={
                     "invoice_number": invoice.invoice_number,
@@ -327,10 +327,32 @@ def ingest_invoice(
                 },
             )
         )
+        if matched_injection_patterns:
+            db.add(
+                AuditEvent(
+                    tenant_id=tenant_id,
+                    entity_type="invoice",
+                    entity_id=invoice.id,
+                    event_type=_AUDIT_EVENT_PROMPT_INJECTION,
+                    actor_type=_AUDIT_ACTOR_TYPE_SYSTEM,
+                    actor_id=_AUDIT_ACTOR_ID_INJECTION_GUARD,
+                    document_hash=invoice.document_hash,
+                    payload={
+                        "matched_patterns": matched_injection_patterns,
+                        "llm_suspicious_flag": False,
+                    },
+                )
+            )
         db.flush()
 
         # Run deterministic reconciliation in the same transaction (never pass threshold overrides).
-        reconcile_invoice(db, tenant_id, invoice.id, commit=False)
+        reconcile_invoice(
+            db,
+            tenant_id,
+            invoice.id,
+            suspicious_instructions_detected=bool(matched_injection_patterns),
+            commit=False,
+        )
 
         case = db.scalar(
             select(ReconciliationCase).where(
@@ -591,8 +613,8 @@ def extract_and_ingest_invoice(
                 entity_type="invoice",
                 entity_id=invoice.id,
                 event_type=_AUDIT_EVENT_INVOICE_RECEIVED,
-                actor_type=_AUDIT_ACTOR_TYPE_SYSTEM,
-                actor_id=_AUDIT_ACTOR_ID_INGESTION,
+                actor_type=principal.actor_type,
+                actor_id=principal.sub,
                 document_hash=invoice.document_hash,
                 payload={
                     "invoice_number": invoice.invoice_number,
