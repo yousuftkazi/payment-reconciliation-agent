@@ -8,11 +8,11 @@ from sqlalchemy.dialects.postgresql import ENUM as PG_ENUM
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Engine
 from sqlalchemy.engine.url import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.enums import IdempotencyStatus, ReconciliationStatus
-from app.db.models import Invoice, PurchaseOrder, ReconciliationCase, Vendor
+from app.db.models import AuditEvent, Invoice, PurchaseOrder, ReconciliationCase, Vendor
 from tests.conftest import (
     drop_test_database,
     ensure_test_database_exists,
@@ -431,4 +431,40 @@ def test_alembic_version_table_at_head(
 ) -> None:
     with test_engine.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == "0003_add_idempotency_keys"
+    assert version == "0004_audit_events_immutable"
+
+
+def test_audit_events_db_immutability_trigger_blocks_update_and_delete(
+    db_session: Session,
+) -> None:
+    event = AuditEvent(
+        id=uuid.uuid4(),
+        tenant_id="tenant_immutable_test",
+        entity_type="reconciliation_case",
+        entity_id=uuid.uuid4(),
+        event_type="CASE_APPROVED",
+        actor_type="HUMAN",
+        actor_id="reviewer_alice",
+        document_hash="a" * 64,
+        payload={"decision": "APPROVED"},
+    )
+    db_session.add(event)
+    db_session.commit()
+
+    with pytest.raises(DBAPIError, match="append-only"):
+        db_session.execute(
+            text("UPDATE audit_events SET actor_id = 'tampered' WHERE id = :id"),
+            {"id": event.id},
+        )
+    db_session.rollback()
+
+    with pytest.raises(DBAPIError, match="append-only"):
+        db_session.execute(
+            text("DELETE FROM audit_events WHERE id = :id"),
+            {"id": event.id},
+        )
+    db_session.rollback()
+
+    persisted = db_session.get(AuditEvent, event.id)
+    assert persisted is not None
+    assert persisted.actor_id == "reviewer_alice"
