@@ -1,4 +1,3 @@
-import re
 from functools import lru_cache
 from typing import Annotated
 
@@ -6,10 +5,10 @@ from fastapi import Depends, Header, HTTPException
 
 from app.core.config import get_settings
 from app.llm.gateway import LLMGateway, create_llm_gateway
-from app.rules.schemas import ActorContext
+from app.rules.schemas import ACTOR_ID_RE, TENANT_ID_RE, ActorContext
 
-_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
-_ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+_TENANT_ID_RE = TENANT_ID_RE
+_ACTOR_ID_RE = ACTOR_ID_RE
 _VALID_ACTOR_TYPES = frozenset({"HUMAN", "AGENT", "SYSTEM"})
 
 __all__ = [

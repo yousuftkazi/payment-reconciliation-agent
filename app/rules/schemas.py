@@ -1,3 +1,4 @@
+import re
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -6,6 +7,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.currency import validate_currency_code
+from app.db.enums import ReconciliationStatus
+
+TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
 
 ActorType = Literal["HUMAN", "AGENT", "SYSTEM"]
 ApprovalDecision = Literal["APPROVED", "REJECTED"]
@@ -213,16 +218,16 @@ class ActorContext(BaseModel):
     @classmethod
     def _validate_tenant_id(cls, value: str) -> str:
         stripped = value.strip()
-        if not stripped or len(stripped) > 64:
-            raise ValueError("tenant_id must be 1-64 non-blank characters.")
+        if not TENANT_ID_RE.match(stripped):
+            raise ValueError("tenant_id must be 1-64 characters matching [A-Za-z0-9._:-].")
         return stripped
 
     @field_validator("actor_id")
     @classmethod
     def _validate_actor_id(cls, value: str) -> str:
         stripped = value.strip()
-        if not stripped or len(stripped) > 128:
-            raise ValueError("actor_id must be 1-128 non-blank characters.")
+        if not ACTOR_ID_RE.match(stripped):
+            raise ValueError("actor_id must be 1-128 characters matching [A-Za-z0-9._:@/-].")
         return stripped
 
 
@@ -250,8 +255,8 @@ class CaseDecisionResult(BaseModel):
 
     case_id: uuid.UUID
     invoice_id: uuid.UUID
-    previous_status: str
-    status: str
+    previous_status: ReconciliationStatus
+    status: ReconciliationStatus
     decision: ApprovalDecision
     approver_id: str
     reason: str

@@ -78,6 +78,7 @@ def list_reconciliation_cases(
 def list_pending_approval_cases(
     db: Annotated[Session, Depends(get_db)],
     tenant_id: Annotated[str, Depends(get_tenant_id)],
+    reason_code: Annotated[ReasonCode | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> PendingApprovalListResponse:
@@ -90,6 +91,8 @@ def list_pending_approval_cases(
         ReconciliationCase.tenant_id == tenant_id,
         ReconciliationCase.status.in_(pending_statuses),
     ]
+    if reason_code is not None:
+        filters.append(ReconciliationCase.reason_code == reason_code.value)
     total = db.scalar(select(func.count()).select_from(ReconciliationCase).where(*filters)) or 0
 
     rows = db.execute(
@@ -240,60 +243,69 @@ def decide_reconciliation_case(
     )
 
     try:
-        claim = claim_idempotency_key(
+        try:
+            claim = claim_idempotency_key(
+                db,
+                tenant_id=actor.tenant_id,
+                endpoint=endpoint,
+                idempotency_key=idempotency_key,
+                request_fingerprint=fingerprint,
+                ttl_hours=settings.idempotency_ttl_hours,
+            )
+        except IdempotencyConflictError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail={"error_code": exc.error_code, "message": exc.message},
+            ) from exc
+
+        if claim.action == "REPLAY":
+            if claim.status_code is None or claim.response_body is None:
+                db.rollback()
+                raise RuntimeError("Idempotency replay missing stored response.")
+            db.rollback()
+            return JSONResponse(
+                status_code=claim.status_code,
+                content=claim.response_body,
+                headers={IDEMPOTENCY_REPLAY_HEADER: "true"},
+            )
+
+        try:
+            result = submit_case_decision(db, actor, case_id, payload, commit=False)
+        except ApprovalAuthorizationError as exc:
+            db.rollback()
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except CaseNotFoundError as exc:
+            db.rollback()
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except InvalidCaseStateTransitionError as exc:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        response_model = CaseDecisionResponse(
+            case_id=result.case_id,
+            invoice_id=result.invoice_id,
+            previous_status=result.previous_status,
+            status=result.status,
+            decision=result.decision,
+            approver_id=result.approver_id,
+            reason=result.reason,
+            decided_at=result.decided_at,
+            audit_event_id=result.audit_event_id,
+        )
+        if claim.record_id is None:
+            db.rollback()
+            raise RuntimeError("Idempotency claim missing record_id.")
+        complete_idempotency_key(
             db,
-            tenant_id=actor.tenant_id,
-            endpoint=endpoint,
-            idempotency_key=idempotency_key,
-            request_fingerprint=fingerprint,
-            ttl_hours=settings.idempotency_ttl_hours,
+            claim.record_id,
+            status_code=200,
+            response_body=response_model.model_dump(mode="json"),
         )
-    except IdempotencyConflictError as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail={"error_code": exc.error_code, "message": exc.message},
-        ) from exc
-
-    if claim.action == "REPLAY":
         db.commit()
-        return JSONResponse(
-            status_code=claim.status_code or 200,
-            content=claim.response_body,
-            headers={IDEMPOTENCY_REPLAY_HEADER: "true"},
-        )
-
-    try:
-        result = submit_case_decision(db, actor, case_id, payload, commit=False)
-    except ApprovalAuthorizationError as exc:
+        return response_model
+    except HTTPException:
+        raise
+    except Exception:
         db.rollback()
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except CaseNotFoundError as exc:
-        db.rollback()
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except InvalidCaseStateTransitionError as exc:
-        db.rollback()
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    response_model = CaseDecisionResponse(
-        case_id=result.case_id,
-        invoice_id=result.invoice_id,
-        previous_status=ReconciliationStatus(result.previous_status),
-        status=ReconciliationStatus(result.status),
-        decision=result.decision,
-        approver_id=result.approver_id,
-        reason=result.reason,
-        decided_at=result.decided_at,
-        audit_event_id=result.audit_event_id,
-    )
-    if claim.record_id is None:
-        db.rollback()
-        raise RuntimeError("Idempotency claim missing record_id.")
-    complete_idempotency_key(
-        db,
-        claim.record_id,
-        status_code=200,
-        response_body=response_model.model_dump(mode="json"),
-    )
-    db.commit()
-    return response_model
+        raise

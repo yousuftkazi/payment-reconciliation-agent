@@ -96,7 +96,7 @@ def _find_prior_duplicate_invoice_id(
     return session.scalar(stmt)
 
 
-def _find_po_consuming_invoice_id(
+def find_po_consuming_invoice_id(
     session: Session,
     tenant_id: str,
     purchase_order_id: uuid.UUID,
@@ -114,6 +114,9 @@ def _find_po_consuming_invoice_id(
         .limit(1)
     )
     return session.scalar(stmt)
+
+
+_find_po_consuming_invoice_id = find_po_consuming_invoice_id
 
 
 def _build_lifecycle_transitions(

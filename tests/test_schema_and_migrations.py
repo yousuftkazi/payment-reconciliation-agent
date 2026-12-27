@@ -468,3 +468,28 @@ def test_audit_events_db_immutability_trigger_blocks_update_and_delete(
     persisted = db_session.get(AuditEvent, event.id)
     assert persisted is not None
     assert persisted.actor_id == "reviewer_alice"
+
+    # Statement-level TRUNCATE trigger is registered on audit_events and guards non-*_test DBs.
+    trigger_names = set(
+        db_session.scalars(
+            text(
+                "SELECT tgname FROM pg_trigger "
+                "WHERE tgrelid = 'audit_events'::regclass AND NOT tgisinternal"
+            )
+        ).all()
+    )
+    assert "trg_audit_events_immutable" in trigger_names
+    assert "trg_audit_events_no_truncate" in trigger_names
+
+    fn_def = db_session.scalar(
+        text("SELECT pg_get_functiondef('prevent_audit_events_truncate()'::regprocedure)")
+    )
+    assert fn_def is not None
+    assert "NOT LIKE '%\\_test'" in fn_def
+
+    # On recon_db_test, TRUNCATE remains permitted so test cleanup works.
+    event_id = event.id
+    db_session.execute(text("TRUNCATE TABLE audit_events"))
+    db_session.commit()
+    db_session.expire_all()
+    assert db_session.get(AuditEvent, event_id) is None

@@ -254,7 +254,7 @@ class ReconciliationCase(Base):
 
 
 class AuditEvent(Base):
-    """Append-only audit trail (UPDATE/DELETE blocked by trigger in 0004_audit_events_immutable)."""
+    """Append-only audit trail (UPDATE/DELETE and non-*_test TRUNCATE blocked by 0004 triggers)."""
 
     __tablename__ = "audit_events"
     __table_args__ = (

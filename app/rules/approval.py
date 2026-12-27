@@ -2,12 +2,16 @@
 
 Invariants enforced here (independent of HTTP layer):
 - Only HUMAN actors may approve or reject cases (AGENT/SYSTEM rejected).
-- Only the target reconciliation_cases row is locked (never joined tables).
+- Only the target reconciliation_cases row is locked by default; when approving
+  a case linked to a PurchaseOrder, that PO row is also locked (in the same
+  ReconciliationCase -> PurchaseOrder order as reconcile_invoice) to prevent
+  PO double-consumption across concurrent approvals or matches.
 - Only PENDING_APPROVAL or EXCEPTION cases may transition to APPROVED/REJECTED.
 - Terminal states (APPROVED, REJECTED) and non-review states (MATCHED, RECEIVED,
   ANALYZED) are immutable against approval transitions.
 - Approval actions update ONLY reconciliation_cases.status / updated_at and
-  append an immutable audit_events row. Vendors, POs, invoices, and ledger
+  append an immutable audit_events row enriched with financial context and any
+  prior LLM/engine provenance metadata. Vendors, POs, invoices, and ledger
   balances are never modified, and zero external payments are triggered.
 """
 
@@ -15,12 +19,14 @@ import uuid
 from datetime import UTC, datetime
 from typing import Final
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.db.enums import ReconciliationStatus
-from app.db.models import AuditEvent, Invoice, ReconciliationCase
+from app.db.models import AuditEvent, Invoice, PurchaseOrder, ReconciliationCase
+from app.rules.engine import ENGINE_VERSION
 from app.rules.schemas import ActorContext, CaseDecisionRequest, CaseDecisionResult
+from app.rules.service import find_po_consuming_invoice_id
 
 APPROVABLE_CASE_STATUSES: Final[frozenset[ReconciliationStatus]] = frozenset(
     {
@@ -30,6 +36,10 @@ APPROVABLE_CASE_STATUSES: Final[frozenset[ReconciliationStatus]] = frozenset(
 )
 AUDIT_EVENT_TYPE_APPROVED: Final[str] = "CASE_APPROVED"
 AUDIT_EVENT_TYPE_REJECTED: Final[str] = "CASE_REJECTED"
+_LLM_PROVENANCE_EVENT_TYPES: Final[tuple[str, ...]] = (
+    "LLM_EXTRACTION_COMPLETED",
+    "LLM_EXPLANATION_GENERATED",
+)
 
 
 class ApprovalAuthorizationError(PermissionError):
@@ -41,7 +51,42 @@ class CaseNotFoundError(LookupError):
 
 
 class InvalidCaseStateTransitionError(ValueError):
-    """Raised when a case is not in an approvable state (PENDING_APPROVAL/EXCEPTION)."""
+    """Raised when a case cannot transition to the requested decision state."""
+
+
+def _collect_model_metadata(
+    session: Session,
+    tenant_id: str,
+    case_id: uuid.UUID,
+    invoice_id: uuid.UUID,
+) -> list[dict[str, object]]:
+    events = session.scalars(
+        select(AuditEvent)
+        .where(
+            AuditEvent.tenant_id == tenant_id,
+            AuditEvent.event_type.in_(_LLM_PROVENANCE_EVENT_TYPES),
+            or_(
+                and_(
+                    AuditEvent.entity_type == "invoice",
+                    AuditEvent.entity_id == invoice_id,
+                ),
+                and_(
+                    AuditEvent.entity_type == "reconciliation_case",
+                    AuditEvent.entity_id == case_id,
+                ),
+            ),
+        )
+        .order_by(AuditEvent.created_at.asc(), AuditEvent.id.asc())
+    ).all()
+    return [
+        {
+            "event_type": ev.event_type,
+            "provider": ev.payload.get("provider"),
+            "model": ev.payload.get("model"),
+            "prompt_version": ev.payload.get("prompt_version"),
+        }
+        for ev in events
+    ]
 
 
 def submit_case_decision(
@@ -59,8 +104,8 @@ def submit_case_decision(
         )
 
     try:
-        # Lock strictly the base reconciliation_cases row to serialize concurrent
-        # reviewers without taking row locks across joined tables.
+        # Lock strictly the base reconciliation_cases row first to serialize
+        # concurrent reviewers without widening locks across joined tables.
         case = session.scalar(
             select(ReconciliationCase)
             .where(
@@ -78,6 +123,27 @@ def submit_case_decision(
                 f"cannot transition to {request.decision}."
             )
 
+        # Guard against PO double-consumption on approval: lock the PO row in the
+        # same lock order as reconcile_invoice and verify no other MATCHED/APPROVED
+        # case already consumes it.
+        if request.decision == "APPROVED" and case.purchase_order_id is not None:
+            session.scalar(
+                select(PurchaseOrder.id)
+                .where(
+                    PurchaseOrder.tenant_id == actor.tenant_id,
+                    PurchaseOrder.id == case.purchase_order_id,
+                )
+                .with_for_update(of=PurchaseOrder.__table__)
+            )
+            consuming_invoice_id = find_po_consuming_invoice_id(
+                session, actor.tenant_id, case.purchase_order_id, case.invoice_id
+            )
+            if consuming_invoice_id is not None:
+                raise InvalidCaseStateTransitionError(
+                    f"Purchase order {case.purchase_order_id} is already consumed by "
+                    f"invoice {consuming_invoice_id}; cannot approve case {case.id}."
+                )
+
         document_hash = session.scalar(
             select(Invoice.document_hash).where(
                 Invoice.tenant_id == actor.tenant_id,
@@ -86,6 +152,10 @@ def submit_case_decision(
         )
         if document_hash is None:
             raise CaseNotFoundError(f"Linked invoice for case {case.id} not found.")
+
+        model_metadata = _collect_model_metadata(
+            session, actor.tenant_id, case.id, case.invoice_id
+        )
 
         decided_at = datetime.now(UTC)
         previous_status = case.status
@@ -118,6 +188,11 @@ def submit_case_decision(
                 "reason_code": case.reason_code,
                 "invoice_id": str(case.invoice_id),
                 "decided_at": decided_at.isoformat(),
+                "discrepancy_minor_units": case.discrepancy_minor_units,
+                "discrepancy_currency": case.discrepancy_currency,
+                "source_refs": case.source_refs,
+                "engine_version": ENGINE_VERSION,
+                "model_metadata": model_metadata,
             },
         )
         session.add(audit_event)
@@ -134,8 +209,8 @@ def submit_case_decision(
     return CaseDecisionResult(
         case_id=case.id,
         invoice_id=case.invoice_id,
-        previous_status=previous_status.value,
-        status=new_status.value,
+        previous_status=previous_status,
+        status=new_status,
         decision=request.decision,
         approver_id=actor.actor_id,
         reason=request.reason,

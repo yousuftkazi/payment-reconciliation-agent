@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from mcp import Client
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -24,6 +25,7 @@ from app.rules.approval import (
     ApprovalAuthorizationError,
     submit_case_decision,
 )
+from app.rules.engine import ENGINE_VERSION
 from app.rules.schemas import ActorContext, CaseDecisionRequest
 from app.rules.service import ImmutableCaseDecisionError, reconcile_invoice
 from scripts.seed_synthetic import load_fixtures, seed_database
@@ -584,3 +586,181 @@ def test_pending_review_queue_fifo_scoping_and_pagination(
     assert str(approved_case.id) not in all_ids
     assert str(rejected_case.id) not in all_ids
     assert str(by_scenario["SCN-EXACT-001"][1].id) not in all_ids
+
+    # Optional reason_code filter on /pending narrows results accurately (M-3).
+    filtered = api_client.get(
+        "/v1/reconciliation-cases/pending?reason_code=IBAN_MISMATCH",
+        headers={"X-Tenant-Id": tenant_a},
+    )
+    assert filtered.status_code == 200
+    filtered_body = filtered.json()
+    assert filtered_body["total"] >= 1
+    assert all(item["reason_code"] == "IBAN_MISMATCH" for item in filtered_body["items"])
+
+
+def test_approve_blocked_when_po_already_consumed(
+    api_client: TestClient, db_session: Session
+) -> None:
+    tenant_id, by_scenario = _seed_and_reconcile_all(db_session)
+    amt_invoice, amt_case = by_scenario["SCN-AMT-001"]
+    assert amt_case.status == ReconciliationStatus.PENDING_APPROVAL
+    assert amt_case.purchase_order_id is not None
+
+    po = db_session.get(PurchaseOrder, amt_case.purchase_order_id)
+    vendor = db_session.get(Vendor, amt_invoice.vendor_id)
+    assert po is not None and vendor is not None
+
+    # Scenario 1: corrected clean invoice arrives against same PO and auto-matches.
+    clean_raw = "Corrected clean invoice matching PO-2026-0004 exactly"
+    clean_inv = Invoice(
+        tenant_id=tenant_id,
+        vendor_id=vendor.id,
+        invoice_number="INV-CORRECTED-0004",
+        po_number_ref=po.po_number,
+        amount_minor=po.amount_minor,
+        currency=po.currency,
+        extracted_iban=vendor.approved_iban,
+        document_hash=compute_document_hash(clean_raw),
+        raw_text=clean_raw,
+        source_filename="corrected_0004.txt",
+    )
+    db_session.add(clean_inv)
+    db_session.commit()
+
+    clean_decision = reconcile_invoice(db_session, tenant_id, clean_inv.id)
+    assert clean_decision.status.value == "MATCHED"
+
+    # Approving the earlier pending case on the same PO must return 409 Conflict (B-1).
+    blocked = api_client.post(
+        f"/v1/reconciliation-cases/{amt_case.id}/decision",
+        headers=_human_headers(tenant_id, "approve-double-po-1"),
+        json={"decision": "APPROVED", "reason": "Trying to approve already-consumed PO."},
+    )
+    assert blocked.status_code == 409
+    assert "already consumed" in blocked.json()["detail"].lower()
+
+    db_session.expire_all()
+    still_pending = db_session.get(ReconciliationCase, amt_case.id)
+    assert still_pending is not None
+    assert still_pending.status == ReconciliationStatus.PENDING_APPROVAL
+
+    # Rejecting the superseded pending case still succeeds with 200.
+    rejected = api_client.post(
+        f"/v1/reconciliation-cases/{amt_case.id}/decision",
+        headers=_human_headers(tenant_id, "reject-superseded-po-1"),
+        json={"decision": "REJECTED", "reason": "Superseded by corrected matching invoice."},
+    )
+    assert rejected.status_code == 200
+    assert rejected.json()["status"] == "REJECTED"
+
+    # Scenario 2: two PENDING_APPROVAL high-value invoices referencing the same PO.
+    hv_invoice, hv_case_1 = by_scenario["SCN-HV-001"]
+    assert hv_case_1.purchase_order_id is not None
+    hv_po = db_session.get(PurchaseOrder, hv_case_1.purchase_order_id)
+    hv_vendor = db_session.get(Vendor, hv_invoice.vendor_id)
+    assert hv_po is not None and hv_vendor is not None
+
+    hv_raw_2 = "Second high-value invoice referencing the same PO"
+    hv_inv_2 = Invoice(
+        tenant_id=tenant_id,
+        vendor_id=hv_vendor.id,
+        invoice_number="INV-HV-DUPLICATE-PO-2",
+        po_number_ref=hv_po.po_number,
+        amount_minor=hv_po.amount_minor,
+        currency=hv_po.currency,
+        extracted_iban=hv_vendor.approved_iban,
+        document_hash=compute_document_hash(hv_raw_2),
+        raw_text=hv_raw_2,
+        source_filename="hv_second.txt",
+    )
+    db_session.add(hv_inv_2)
+    db_session.commit()
+    reconcile_invoice(db_session, tenant_id, hv_inv_2.id)
+    hv_case_2 = db_session.scalar(
+        select(ReconciliationCase).where(
+            ReconciliationCase.tenant_id == tenant_id,
+            ReconciliationCase.invoice_id == hv_inv_2.id,
+        )
+    )
+    assert hv_case_2 is not None
+    assert hv_case_2.status == ReconciliationStatus.PENDING_APPROVAL
+
+    assert (
+        api_client.post(
+            f"/v1/reconciliation-cases/{hv_case_1.id}/decision",
+            headers=_human_headers(tenant_id, "approve-hv-first-po"),
+            json={"decision": "APPROVED", "reason": "First high-value invoice approved."},
+        ).status_code
+        == 200
+    )
+    second_blocked = api_client.post(
+        f"/v1/reconciliation-cases/{hv_case_2.id}/decision",
+        headers=_human_headers(tenant_id, "approve-hv-second-po"),
+        json={"decision": "APPROVED", "reason": "Second approval must conflict."},
+    )
+    assert second_blocked.status_code == 409
+
+
+def test_exception_status_transition_and_audit_trail_provenance(
+    api_client: TestClient, db_session: Session
+) -> None:
+    tenant_id, by_scenario = _seed_and_reconcile_all(db_session)
+    invoice, case = by_scenario["SCN-HV-001"]
+    case.status = ReconciliationStatus.EXCEPTION
+    db_session.add(
+        AuditEvent(
+            tenant_id=tenant_id,
+            entity_type="invoice",
+            entity_id=invoice.id,
+            event_type="LLM_EXTRACTION_COMPLETED",
+            actor_type="LLM",
+            actor_id="gemini:gemini-helium",
+            document_hash=invoice.document_hash,
+            payload={
+                "provider": "gemini",
+                "model": "gemini-helium",
+                "prompt_version": "invoice_extract_v1",
+            },
+        )
+    )
+    db_session.commit()
+
+    approve_resp = api_client.post(
+        f"/v1/reconciliation-cases/{case.id}/decision",
+        headers=_human_headers(tenant_id, "approve-exception-001", actor_id="director.sara"),
+        json={"decision": "APPROVED", "reason": "Reviewed exception and LLM provenance."},
+    )
+    assert approve_resp.status_code == 200
+    body = approve_resp.json()
+    assert body["previous_status"] == "EXCEPTION"
+    assert body["status"] == "APPROVED"
+
+    detail = api_client.get(
+        f"/v1/reconciliation-cases/{case.id}",
+        headers={"X-Tenant-Id": tenant_id},
+    )
+    assert detail.status_code == 200
+    events = detail.json()["audit_events"]
+    assert len(events) >= 3
+    last_event = events[-1]
+    assert last_event["event_type"] == AUDIT_EVENT_TYPE_APPROVED
+    payload = last_event["payload"]
+    assert payload["engine_version"] == ENGINE_VERSION
+    assert "source_refs" in payload
+    assert "discrepancy_minor_units" in payload
+    assert "discrepancy_currency" in payload
+    assert payload["model_metadata"] == [
+        {
+            "event_type": "LLM_EXTRACTION_COMPLETED",
+            "provider": "gemini",
+            "model": "gemini-helium",
+            "prompt_version": "invoice_extract_v1",
+        }
+    ]
+
+
+def test_actor_context_rejects_control_characters() -> None:
+    with pytest.raises(ValidationError):
+        ActorContext(tenant_id="bad\ntenant", actor_type="HUMAN", actor_id="alice")
+    with pytest.raises(ValidationError):
+        ActorContext(tenant_id="tenant_a", actor_type="HUMAN", actor_id="alice\nbob")
