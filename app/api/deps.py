@@ -1,13 +1,24 @@
-import re
 from functools import lru_cache
 from typing import Annotated
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException
 
 from app.core.config import get_settings
 from app.llm.gateway import LLMGateway, create_llm_gateway
+from app.rules.schemas import ACTOR_ID_RE, TENANT_ID_RE, ActorContext
 
-_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+_TENANT_ID_RE = TENANT_ID_RE
+_ACTOR_ID_RE = ACTOR_ID_RE
+_VALID_ACTOR_TYPES = frozenset({"HUMAN", "AGENT", "SYSTEM"})
+
+__all__ = [
+    "ActorContext",
+    "close_cached_llm_gateway",
+    "get_actor_context",
+    "get_idempotency_key",
+    "get_llm_gateway",
+    "get_tenant_id",
+]
 
 
 def get_tenant_id(
@@ -46,6 +57,39 @@ def get_idempotency_key(
             ),
         )
     return normalized
+
+
+def get_actor_context(
+    tenant_id: Annotated[str, Depends(get_tenant_id)],
+    x_actor_type: Annotated[str, Header(alias="X-Actor-Type")],
+    x_actor_id: Annotated[str, Header(alias="X-Actor-Id")],
+) -> ActorContext:
+    """Extract explicit actor identity from X-Tenant-Id, X-Actor-Type, and X-Actor-Id.
+
+    Security note: Phase 7 authentication middleware will replace this header
+    extraction with verified JWT/bearer token claims without changing any
+    downstream approval service logic. Callers must never pass ``tenant_id``,
+    ``actor_type``, or ``actor_id`` inside JSON request bodies.
+    """
+    normalized_type = x_actor_type.strip().upper()
+    if normalized_type not in _VALID_ACTOR_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail="X-Actor-Type header must be one of HUMAN, AGENT, or SYSTEM.",
+        )
+
+    normalized_actor_id = x_actor_id.strip()
+    if not _ACTOR_ID_RE.match(normalized_actor_id):
+        raise HTTPException(
+            status_code=422,
+            detail="X-Actor-Id header must be 1-128 characters matching [A-Za-z0-9._:@/-].",
+        )
+
+    return ActorContext(
+        tenant_id=tenant_id,
+        actor_type=normalized_type,  # type: ignore[arg-type]
+        actor_id=normalized_actor_id,
+    )
 
 
 @lru_cache(maxsize=1)

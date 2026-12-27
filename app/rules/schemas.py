@@ -1,11 +1,19 @@
+import re
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.currency import validate_currency_code
+from app.db.enums import ReconciliationStatus
+
+TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+
+ActorType = Literal["HUMAN", "AGENT", "SYSTEM"]
+ApprovalDecision = Literal["APPROVED", "REJECTED"]
 
 
 class DecisionStatus(StrEnum):
@@ -195,3 +203,62 @@ class ReconciliationDecision(BaseModel):
                 "must be set together or both null."
             )
         return self
+
+
+class ActorContext(BaseModel):
+    """Explicit caller identity for authorization and immutable audit logging."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str
+    actor_type: ActorType
+    actor_id: str
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _validate_tenant_id(cls, value: str) -> str:
+        stripped = value.strip()
+        if not TENANT_ID_RE.match(stripped):
+            raise ValueError("tenant_id must be 1-64 characters matching [A-Za-z0-9._:-].")
+        return stripped
+
+    @field_validator("actor_id")
+    @classmethod
+    def _validate_actor_id(cls, value: str) -> str:
+        stripped = value.strip()
+        if not ACTOR_ID_RE.match(stripped):
+            raise ValueError("actor_id must be 1-128 characters matching [A-Za-z0-9._:@/-].")
+        return stripped
+
+
+class CaseDecisionRequest(BaseModel):
+    """Strict human approval/rejection decision payload (no actor/tenant fields)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: ApprovalDecision
+    reason: str
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason(cls, value: str) -> str:
+        stripped = value.strip()
+        if len(stripped) < 3 or len(stripped) > 1000:
+            raise ValueError("reason must be 3-1000 characters after trimming whitespace.")
+        return stripped
+
+
+class CaseDecisionResult(BaseModel):
+    """Domain result emitted by submit_case_decision."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    case_id: uuid.UUID
+    invoice_id: uuid.UUID
+    previous_status: ReconciliationStatus
+    status: ReconciliationStatus
+    decision: ApprovalDecision
+    approver_id: str
+    reason: str
+    decided_at: datetime
+    audit_event_id: uuid.UUID

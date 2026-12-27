@@ -8,18 +8,24 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.core.currency import validate_currency_code
 from app.core.hashing import canonicalize_raw_text, compute_document_hash
 from app.db.enums import ReconciliationStatus
+from app.rules.schemas import ApprovalDecision, CaseDecisionRequest
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 MAX_RAW_TEXT_LENGTH = 200_000
 
 __all__ = [
+    "ApprovalDecision",
     "AuditEventResponse",
+    "CaseDecisionRequest",
+    "CaseDecisionResponse",
     "InvoiceDetailResponse",
     "InvoiceExtractRequest",
     "InvoiceIngestRequest",
     "InvoiceIngestResponse",
     "InvoiceSummaryResponse",
     "MAX_RAW_TEXT_LENGTH",
+    "PendingApprovalItem",
+    "PendingApprovalListResponse",
     "ReconciliationCaseDetailResponse",
     "ReconciliationCaseListResponse",
     "ReconciliationCaseSummaryResponse",
@@ -234,3 +240,44 @@ class InvoiceIngestResponse(BaseModel):
     invoice: InvoiceSummaryResponse
     reconciliation_case: ReconciliationCaseSummaryResponse
     duplicate_document: bool
+
+
+class CaseDecisionResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    case_id: uuid.UUID
+    invoice_id: uuid.UUID
+    previous_status: ReconciliationStatus
+    status: ReconciliationStatus
+    decision: ApprovalDecision
+    approver_id: str
+    reason: str
+    decided_at: datetime
+    audit_event_id: uuid.UUID
+
+
+class PendingApprovalItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    case_id: uuid.UUID
+    invoice_id: uuid.UUID
+    invoice_number: str
+    vendor_code: str | None
+    amount_minor: int
+    currency: str
+    discrepancy_minor_units: int | None
+    discrepancy_currency: str | None
+    rule_id: str | None
+    reason_code: str | None
+    explanation: str | None
+    status: ReconciliationStatus
+    created_at: datetime
+
+
+class PendingApprovalListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[PendingApprovalItem]
+    total: int
+    limit: int
+    offset: int
