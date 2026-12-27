@@ -1,3 +1,5 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI
@@ -7,6 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.deps import close_cached_llm_gateway
 from app.api.routes import cases, invoices
 from app.db.session import get_db
 
@@ -16,7 +19,17 @@ class HealthResponse(BaseModel):
     database: Literal["connected", "unreachable"]
 
 
-app = FastAPI(title="Payment & Invoice Reconciliation Agent", version="0.1.0")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    yield
+    close_cached_llm_gateway()
+
+
+app = FastAPI(
+    title="Payment & Invoice Reconciliation Agent",
+    version="0.1.0",
+    lifespan=_lifespan,
+)
 app.include_router(invoices.router)
 app.include_router(cases.router)
 

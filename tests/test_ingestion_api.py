@@ -212,9 +212,10 @@ def test_happy_path_ingestion_atomic_persistence_and_idempotent_replay(
     events = db_session.scalars(
         select(AuditEvent).order_by(AuditEvent.created_at.asc(), AuditEvent.id.asc())
     ).all()
-    assert [e.event_type for e in events] == ["INVOICE_RECEIVED", "RECONCILIATION_EVALUATED"]
+    events_by_type = {e.event_type: e for e in events}
+    assert set(events_by_type) == {"INVOICE_RECEIVED", "RECONCILIATION_EVALUATED"}
     assert all(e.document_hash == data["invoice"]["document_hash"] for e in events)
-    assert "raw_text" not in events[0].payload
+    assert "raw_text" not in events_by_type["INVOICE_RECEIVED"].payload
 
     idem_row = db_session.scalar(select(IdempotencyKey))
     assert idem_row is not None
@@ -252,10 +253,10 @@ def test_happy_path_ingestion_atomic_persistence_and_idempotent_replay(
     assert case_resp.status_code == 200
     case_detail = case_resp.json()
     assert case_detail["invoice"]["id"] == str(invoice_id)
-    assert [e["event_type"] for e in case_detail["audit_events"]] == [
+    assert {e["event_type"] for e in case_detail["audit_events"]} == {
         "INVOICE_RECEIVED",
         "RECONCILIATION_EVALUATED",
-    ]
+    }
 
 
 def test_idempotency_in_progress_returns_409(

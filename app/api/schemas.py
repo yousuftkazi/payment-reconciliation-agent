@@ -15,6 +15,7 @@ MAX_RAW_TEXT_LENGTH = 200_000
 __all__ = [
     "AuditEventResponse",
     "InvoiceDetailResponse",
+    "InvoiceExtractRequest",
     "InvoiceIngestRequest",
     "InvoiceIngestResponse",
     "InvoiceSummaryResponse",
@@ -109,6 +110,54 @@ class InvoiceIngestRequest(BaseModel):
 
     @model_validator(mode="after")
     def _verify_document_hash(self) -> "InvoiceIngestRequest":
+        if self.document_hash is not None:
+            expected = compute_document_hash(self.raw_text)
+            if self.document_hash != expected:
+                raise ValueError("document_hash does not match SHA-256 of raw_text.")
+        return self
+
+
+class InvoiceExtractRequest(BaseModel):
+    """Strict request schema for POST /v1/invoices/extract.
+
+    ``extra="forbid"`` rejects unexpected fields including any ``tenant_id``
+    supplied in the JSON body.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    raw_text: str = Field(min_length=1, max_length=MAX_RAW_TEXT_LENGTH)
+    source_filename: str = Field(min_length=1, max_length=255)
+    document_hash: str | None = None
+
+    @field_validator("raw_text")
+    @classmethod
+    def _validate_raw_text(cls, value: str) -> str:
+        canonical = canonicalize_raw_text(value)
+        if not canonical.strip():
+            raise ValueError("raw_text must not be blank.")
+        return canonical
+
+    @field_validator("source_filename")
+    @classmethod
+    def _validate_source_filename(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Field must not be blank.")
+        return stripped
+
+    @field_validator("document_hash")
+    @classmethod
+    def _validate_document_hash(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not _SHA256_HEX_RE.match(stripped):
+            raise ValueError("document_hash must be a 64-character hexadecimal SHA-256 digest.")
+        return stripped.lower()
+
+    @model_validator(mode="after")
+    def _verify_document_hash(self) -> "InvoiceExtractRequest":
         if self.document_hash is not None:
             expected = compute_document_hash(self.raw_text)
             if self.document_hash != expected:

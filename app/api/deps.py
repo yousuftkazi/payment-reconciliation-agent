@@ -1,7 +1,11 @@
 import re
+from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Header, HTTPException
+
+from app.core.config import get_settings
+from app.llm.gateway import LLMGateway, create_llm_gateway
 
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
@@ -19,9 +23,7 @@ def get_tenant_id(
     if not _TENANT_ID_RE.match(normalized):
         raise HTTPException(
             status_code=422,
-            detail=(
-                "X-Tenant-Id header must be 1-64 characters matching [A-Za-z0-9._:-]."
-            ),
+            detail="X-Tenant-Id header must be 1-64 characters matching [A-Za-z0-9._:-].",
         )
     return normalized
 
@@ -44,3 +46,23 @@ def get_idempotency_key(
             ),
         )
     return normalized
+
+
+@lru_cache(maxsize=1)
+def _get_cached_llm_gateway() -> LLMGateway:
+    return create_llm_gateway(get_settings())
+
+
+def get_llm_gateway() -> LLMGateway:
+    """Provide the cached model-agnostic LLM gateway (overridable in tests)."""
+    return _get_cached_llm_gateway()
+
+
+def close_cached_llm_gateway() -> None:
+    """Close and clear the cached LLM gateway client pool on application shutdown."""
+    if _get_cached_llm_gateway.cache_info().currsize > 0:
+        gateway = _get_cached_llm_gateway()
+        close_fn = getattr(gateway, "close", None)
+        if callable(close_fn):
+            close_fn()
+    _get_cached_llm_gateway.cache_clear()

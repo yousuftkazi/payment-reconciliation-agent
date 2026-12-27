@@ -412,3 +412,22 @@ def test_rules_package_exports_remain_db_free() -> None:
     assert "reconcile_invoice" not in rules_pkg.__all__
     assert "evaluate_reconciliation" in rules_pkg.__all__
     assert "ENGINE_VERSION" in rules_pkg.__all__
+
+
+def test_suspicious_instructions_flag_blocks_exact_match() -> None:
+    vendor = _make_vendor()
+    po = _make_po(vendor, amount_minor=25_000)
+    inv = _make_invoice(vendor_id=vendor.id, amount_minor=25_000)
+
+    decision = evaluate_reconciliation(
+        ReconciliationContext(
+            invoice=inv,
+            vendor=vendor,
+            purchase_order=po,
+            suspicious_instructions_detected=True,
+        ),
+        evaluated_at=FIXED_TIME,
+    )
+    assert decision.status == DecisionStatus.PENDING_APPROVAL
+    assert decision.rule_id == RuleId.RULE_SUSPICIOUS_DOCUMENT_INSTRUCTIONS
+    assert decision.reason_code == ReasonCode.SUSPICIOUS_INSTRUCTIONS_DETECTED
