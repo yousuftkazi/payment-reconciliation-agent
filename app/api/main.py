@@ -13,7 +13,9 @@ from starlette.routing import Route
 
 from app.api.deps import close_cached_llm_gateway
 from app.api.routes import cases, invoices
-from app.db.session import get_db
+from app.core.config import get_settings
+from app.core.telemetry import configure_telemetry, shutdown_telemetry
+from app.db.session import engine, get_db
 from app.mcp import create_mcp_http_app, mcp_server
 
 logger = logging.getLogger(__name__)
@@ -28,11 +30,13 @@ class HealthResponse(BaseModel):
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    configure_telemetry(app=_app, engine=engine, settings=get_settings())
     try:
         async with mcp_http_app.lifespan():
             yield
     finally:
         close_cached_llm_gateway()
+        shutdown_telemetry()
 
 
 app = FastAPI(

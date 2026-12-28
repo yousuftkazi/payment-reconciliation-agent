@@ -5,6 +5,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.telemetry import trace_reconciliation_evaluation
 from app.db.enums import ReconciliationStatus
 from app.db.models import AuditEvent, Invoice, PurchaseOrder, ReconciliationCase, Vendor
 from app.rules.engine import ENGINE_VERSION, evaluate_reconciliation
@@ -171,163 +172,171 @@ def reconcile_invoice(
         else settings.approval_threshold_currency
     )
 
-    try:
-        invoice = session.scalar(
-            select(Invoice)
-            .where(
-                Invoice.tenant_id == normalized_tenant_id,
-                Invoice.id == invoice_id,
-            )
-            .with_for_update()
-        )
-        if invoice is None:
-            raise InvoiceNotFoundError(
-                f"Invoice {invoice_id} not found for tenant {normalized_tenant_id!r}."
-            )
-
-        existing_case = session.scalar(
-            select(ReconciliationCase)
-            .where(
-                ReconciliationCase.tenant_id == normalized_tenant_id,
-                ReconciliationCase.invoice_id == invoice.id,
-            )
-            .with_for_update()
-        )
-        if existing_case is not None and existing_case.status in LOCKED_CASE_STATUSES:
-            raise ImmutableCaseDecisionError(
-                f"Reconciliation case {existing_case.id} is locked with status "
-                f"{existing_case.status.value} and cannot be automatically re-evaluated."
-            )
-
-        vendor: Vendor | None = None
-        if invoice.vendor_id is not None:
-            # Lock vendor row to serialize concurrent duplicate-invoice checks per vendor.
-            vendor = session.scalar(
-                select(Vendor)
+    with trace_reconciliation_evaluation(normalized_tenant_id) as eval_trace:
+        try:
+            invoice = session.scalar(
+                select(Invoice)
                 .where(
-                    Vendor.tenant_id == normalized_tenant_id,
-                    Vendor.id == invoice.vendor_id,
+                    Invoice.tenant_id == normalized_tenant_id,
+                    Invoice.id == invoice_id,
                 )
                 .with_for_update()
             )
+            if invoice is None:
+                raise InvoiceNotFoundError(
+                    f"Invoice {invoice_id} not found for tenant {normalized_tenant_id!r}."
+                )
 
-        po: PurchaseOrder | None = None
-        po_ref = invoice.po_number_ref.strip() if invoice.po_number_ref else ""
-        if vendor is not None and po_ref:
-            # Lock PO row to serialize concurrent PO double-consumption checks.
-            po = session.scalar(
-                select(PurchaseOrder)
+            existing_case = session.scalar(
+                select(ReconciliationCase)
                 .where(
-                    PurchaseOrder.tenant_id == normalized_tenant_id,
-                    PurchaseOrder.vendor_id == vendor.id,
-                    PurchaseOrder.po_number == po_ref,
+                    ReconciliationCase.tenant_id == normalized_tenant_id,
+                    ReconciliationCase.invoice_id == invoice.id,
                 )
                 .with_for_update()
             )
-
-        duplicate_invoice_id = _find_prior_duplicate_invoice_id(
-            session, normalized_tenant_id, invoice, existing_case
-        )
-        po_consumed_by_invoice_id = (
-            _find_po_consuming_invoice_id(session, normalized_tenant_id, po.id, invoice.id)
-            if po is not None
-            else None
-        )
-
-        context = ReconciliationContext(
-            invoice=InvoiceInput(
-                id=invoice.id,
-                tenant_id=invoice.tenant_id,
-                vendor_id=invoice.vendor_id,
-                invoice_number=invoice.invoice_number,
-                po_number_ref=invoice.po_number_ref,
-                amount_minor=invoice.amount_minor,
-                currency=invoice.currency,
-                extracted_iban=invoice.extracted_iban,
-                document_hash=invoice.document_hash,
-            ),
-            vendor=(
-                VendorInput(
-                    id=vendor.id,
-                    tenant_id=vendor.tenant_id,
-                    vendor_code=vendor.vendor_code,
-                    name=vendor.name,
-                    approved_iban=vendor.approved_iban,
-                    default_currency=vendor.default_currency,
+            if existing_case is not None and existing_case.status in LOCKED_CASE_STATUSES:
+                raise ImmutableCaseDecisionError(
+                    f"Reconciliation case {existing_case.id} is locked with status "
+                    f"{existing_case.status.value} and cannot be automatically re-evaluated."
                 )
-                if vendor is not None
-                else None
-            ),
-            purchase_order=(
-                PurchaseOrderInput(
-                    id=po.id,
-                    tenant_id=po.tenant_id,
-                    vendor_id=po.vendor_id,
-                    po_number=po.po_number,
-                    amount_minor=po.amount_minor,
-                    currency=po.currency,
+
+            vendor: Vendor | None = None
+            if invoice.vendor_id is not None:
+                # Lock vendor row to serialize concurrent duplicate-invoice checks per vendor.
+                vendor = session.scalar(
+                    select(Vendor)
+                    .where(
+                        Vendor.tenant_id == normalized_tenant_id,
+                        Vendor.id == invoice.vendor_id,
+                    )
+                    .with_for_update()
                 )
+
+            po: PurchaseOrder | None = None
+            po_ref = invoice.po_number_ref.strip() if invoice.po_number_ref else ""
+            if vendor is not None and po_ref:
+                # Lock PO row to serialize concurrent PO double-consumption checks.
+                po = session.scalar(
+                    select(PurchaseOrder)
+                    .where(
+                        PurchaseOrder.tenant_id == normalized_tenant_id,
+                        PurchaseOrder.vendor_id == vendor.id,
+                        PurchaseOrder.po_number == po_ref,
+                    )
+                    .with_for_update()
+                )
+
+            duplicate_invoice_id = _find_prior_duplicate_invoice_id(
+                session, normalized_tenant_id, invoice, existing_case
+            )
+            po_consumed_by_invoice_id = (
+                _find_po_consuming_invoice_id(session, normalized_tenant_id, po.id, invoice.id)
                 if po is not None
                 else None
-            ),
-            duplicate_invoice_id=duplicate_invoice_id,
-            po_consumed_by_invoice_id=po_consumed_by_invoice_id,
-            suspicious_instructions_detected=suspicious_instructions_detected,
-            approval_threshold_minor=threshold_minor,
-            approval_threshold_currency=threshold_currency,
-        )
-
-        decision = evaluate_reconciliation(context)
-
-        is_new_case = existing_case is None
-        previous_status = existing_case.status.value if existing_case is not None else None
-        lifecycle_transitions = _build_lifecycle_transitions(is_new_case, decision.status)
-
-        if existing_case is None:
-            case = ReconciliationCase(
-                tenant_id=normalized_tenant_id,
-                invoice_id=invoice.id,
             )
-            session.add(case)
-        else:
-            case = existing_case
 
-        case.purchase_order_id = po.id if po is not None else None
-        case.status = ReconciliationStatus(decision.status.value)
-        case.rule_id = decision.rule_id.value
-        case.reason_code = decision.reason_code.value
-        case.discrepancy_minor_units = decision.discrepancy_minor_units
-        case.discrepancy_currency = decision.discrepancy_currency
-        case.source_refs = decision.source_refs
-        case.rule_findings = [finding.model_dump(mode="json") for finding in decision.findings]
-        case.explanation = decision.explanation
-        session.flush()
-
-        audit_payload = {
-            **decision.model_dump(mode="json"),
-            "engine_version": ENGINE_VERSION,
-            "previous_status": previous_status,
-            "lifecycle_transitions": lifecycle_transitions,
-        }
-        session.add(
-            AuditEvent(
-                tenant_id=normalized_tenant_id,
-                entity_type="reconciliation_case",
-                entity_id=case.id,
-                event_type=AUDIT_EVENT_TYPE_EVALUATED,
-                actor_type=AUDIT_ACTOR_TYPE_SYSTEM,
-                actor_id=AUDIT_ACTOR_ID_ENGINE,
-                document_hash=invoice.document_hash,
-                payload=audit_payload,
+            context = ReconciliationContext(
+                invoice=InvoiceInput(
+                    id=invoice.id,
+                    tenant_id=invoice.tenant_id,
+                    vendor_id=invoice.vendor_id,
+                    invoice_number=invoice.invoice_number,
+                    po_number_ref=invoice.po_number_ref,
+                    amount_minor=invoice.amount_minor,
+                    currency=invoice.currency,
+                    extracted_iban=invoice.extracted_iban,
+                    document_hash=invoice.document_hash,
+                ),
+                vendor=(
+                    VendorInput(
+                        id=vendor.id,
+                        tenant_id=vendor.tenant_id,
+                        vendor_code=vendor.vendor_code,
+                        name=vendor.name,
+                        approved_iban=vendor.approved_iban,
+                        default_currency=vendor.default_currency,
+                    )
+                    if vendor is not None
+                    else None
+                ),
+                purchase_order=(
+                    PurchaseOrderInput(
+                        id=po.id,
+                        tenant_id=po.tenant_id,
+                        vendor_id=po.vendor_id,
+                        po_number=po.po_number,
+                        amount_minor=po.amount_minor,
+                        currency=po.currency,
+                    )
+                    if po is not None
+                    else None
+                ),
+                duplicate_invoice_id=duplicate_invoice_id,
+                po_consumed_by_invoice_id=po_consumed_by_invoice_id,
+                suspicious_instructions_detected=suspicious_instructions_detected,
+                approval_threshold_minor=threshold_minor,
+                approval_threshold_currency=threshold_currency,
             )
-        )
-        if commit:
-            session.commit()
-        else:
+
+            decision = evaluate_reconciliation(context)
+            eval_trace.record_decision(
+                status=decision.status.value,
+                rule_id=decision.rule_id.value,
+                reason_code=decision.reason_code.value,
+            )
+
+            is_new_case = existing_case is None
+            previous_status = existing_case.status.value if existing_case is not None else None
+            lifecycle_transitions = _build_lifecycle_transitions(is_new_case, decision.status)
+
+            if existing_case is None:
+                case = ReconciliationCase(
+                    tenant_id=normalized_tenant_id,
+                    invoice_id=invoice.id,
+                )
+                session.add(case)
+            else:
+                case = existing_case
+
+            case.purchase_order_id = po.id if po is not None else None
+            case.status = ReconciliationStatus(decision.status.value)
+            case.rule_id = decision.rule_id.value
+            case.reason_code = decision.reason_code.value
+            case.discrepancy_minor_units = decision.discrepancy_minor_units
+            case.discrepancy_currency = decision.discrepancy_currency
+            case.source_refs = decision.source_refs
+            case.rule_findings = [
+                finding.model_dump(mode="json") for finding in decision.findings
+            ]
+            case.explanation = decision.explanation
             session.flush()
-    except Exception:
-        if commit:
-            session.rollback()
-        raise
+
+            audit_payload = {
+                **decision.model_dump(mode="json"),
+                "engine_version": ENGINE_VERSION,
+                "previous_status": previous_status,
+                "lifecycle_transitions": lifecycle_transitions,
+            }
+            session.add(
+                AuditEvent(
+                    tenant_id=normalized_tenant_id,
+                    entity_type="reconciliation_case",
+                    entity_id=case.id,
+                    event_type=AUDIT_EVENT_TYPE_EVALUATED,
+                    actor_type=AUDIT_ACTOR_TYPE_SYSTEM,
+                    actor_id=AUDIT_ACTOR_ID_ENGINE,
+                    document_hash=invoice.document_hash,
+                    payload=audit_payload,
+                )
+            )
+            if commit:
+                session.commit()
+            else:
+                session.flush()
+        except Exception:
+            if commit:
+                session.rollback()
+            raise
 
     return decision

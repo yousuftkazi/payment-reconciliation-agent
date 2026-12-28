@@ -1,7 +1,7 @@
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.core.currency import validate_currency_code
@@ -43,6 +43,43 @@ class Settings(BaseSettings):
     jwt_issuer: str = "payment-reconciliation-agent"
     jwt_audience: str = "payment-reconciliation-api"
     max_invoice_text_chars: int = Field(default=32_000, gt=0)
+
+    otel_enabled: bool = False
+    otel_exporter: Literal["none", "console", "otlp"] = "none"
+    otel_service_name: str = "payment-reconciliation-agent"
+    otel_exporter_otlp_endpoint: str | None = None
+
+    @field_validator("otel_exporter", mode="before")
+    @classmethod
+    def _normalize_otel_exporter(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("otel_service_name")
+    @classmethod
+    def _validate_otel_service_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("OTEL_SERVICE_NAME must not be blank.")
+        return stripped
+
+    @field_validator("otel_exporter_otlp_endpoint", mode="before")
+    @classmethod
+    def _normalize_otlp_endpoint(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @model_validator(mode="after")
+    def _validate_otlp_endpoint_scheme(self) -> "Settings":
+        endpoint = self.otel_exporter_otlp_endpoint
+        if endpoint is not None and not endpoint.startswith(("http://", "https://")):
+            raise ValueError(
+                "OTEL_EXPORTER_OTLP_ENDPOINT must start with 'http://' or 'https://'."
+            )
+        return self
 
     @field_validator("jwt_secret_key")
     @classmethod

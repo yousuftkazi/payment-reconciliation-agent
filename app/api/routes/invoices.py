@@ -33,6 +33,7 @@ from app.api.schemas import (
     compute_document_hash,
 )
 from app.core.config import get_settings
+from app.core.telemetry import trace_llm_call
 from app.db.enums import ReconciliationStatus
 from app.db.models import AuditEvent, Invoice, ReconciliationCase, Vendor
 from app.llm.gateway import LLMGateway
@@ -502,7 +503,28 @@ def extract_and_ingest_invoice(
 
     # External LLM extraction + deterministic Decimal parsing (NO DB transaction open)
     try:
-        extraction = gateway.extract_invoice(payload.raw_text)
+        with trace_llm_call("extract_invoice") as llm_trace:
+            try:
+                extraction = gateway.extract_invoice(payload.raw_text)
+            except LLMTimeoutError as exc:
+                llm_trace.record_failure("timeout", error_type=type(exc).__name__)
+                raise
+            except LLMProviderError as exc:
+                llm_trace.record_failure("provider_error", error_type=type(exc).__name__)
+                raise
+            except LLMValidationError as exc:
+                llm_trace.record_failure("validation_error", error_type=type(exc).__name__)
+                raise
+            usage = extraction.usage
+            llm_trace.record_success(
+                provider=usage.provider,
+                model=usage.model,
+                prompt_version=usage.prompt_version,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                latency_ms=usage.latency_ms,
+                outcome="ok",
+            )
         parsed = parse_extracted_invoice(extraction.extracted)
     except LLMTimeoutError:
         mark_idempotency_failed(db, claim_record_id)
@@ -735,7 +757,23 @@ def extract_and_ingest_invoice(
     # Optional external LLM explanation (NO DB transaction open; best-effort)
     explanation_result = None
     try:
-        explanation_result = gateway.explain_reconciliation(explanation_ctx, decision)
+        with trace_llm_call("explain_reconciliation") as llm_trace:
+            try:
+                explanation_result = gateway.explain_reconciliation(explanation_ctx, decision)
+            except Exception as exc:
+                llm_trace.record_failure("error", error_type=type(exc).__name__)
+                explanation_result = None
+            else:
+                exp_usage = explanation_result.usage
+                llm_trace.record_success(
+                    provider=exp_usage.provider,
+                    model=exp_usage.model,
+                    prompt_version=exp_usage.prompt_version,
+                    input_tokens=exp_usage.input_tokens,
+                    output_tokens=exp_usage.output_tokens,
+                    latency_ms=exp_usage.latency_ms,
+                    outcome="ok",
+                )
     except Exception:
         explanation_result = None
 
