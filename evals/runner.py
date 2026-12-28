@@ -13,7 +13,7 @@ from typing import Literal
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.engine.url import make_url
@@ -101,6 +101,20 @@ class EvalDataset(BaseModel):
     purchase_orders: list[EvalPOSeed]
     cases: list[EvalCase]
 
+    @model_validator(mode="after")
+    def _validate_case_ids_and_dependencies(self) -> "EvalDataset":
+        seen: set[str] = set()
+        for case in self.cases:
+            if case.case_id in seen:
+                raise ValueError(f"Duplicate eval case_id: {case.case_id!r}.")
+            if case.depends_on is not None and case.depends_on not in seen:
+                raise ValueError(
+                    f"Eval case {case.case_id!r} depends_on {case.depends_on!r}, "
+                    "which does not appear earlier in dataset.cases."
+                )
+            seen.add(case.case_id)
+        return self
+
 
 class EvalCaseResult(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -175,22 +189,23 @@ class EvalReport(BaseModel):
 
 
 class EvalStubLLMGateway:
-    """Deterministic offline LLM gateway keyed by canonical document hash."""
+    """Stateless deterministic offline LLM gateway keyed by document hash and invoice key."""
 
     def __init__(self, cases: list[EvalCase]) -> None:
         self._cases_by_hash: dict[str, EvalCase] = {}
-        self._last_case_id: str | None = None
+        self._cases_by_invoice_key: dict[tuple[str, str], EvalCase] = {}
         for case in cases:
             doc_hash = compute_document_hash(canonicalize_raw_text(case.raw_text))
             self._cases_by_hash.setdefault(doc_hash, case)
-        self._cases_by_id: dict[str, EvalCase] = {case.case_id: case for case in cases}
+            if case.stub_extraction.invoice_number is not None:
+                key = (case.stub_extraction.invoice_number, case.source_filename)
+                self._cases_by_invoice_key.setdefault(key, case)
 
     def extract_invoice(self, raw_text: str) -> ExtractionResult:
         doc_hash = compute_document_hash(canonicalize_raw_text(raw_text))
         case = self._cases_by_hash.get(doc_hash)
         if case is None:
             raise ValueError(f"No offline eval stub found for document hash {doc_hash}.")
-        self._last_case_id = case.case_id
         input_tokens = max(50, len(raw_text) // 4)
         output_tokens = 96
         return ExtractionResult(
@@ -210,7 +225,8 @@ class EvalStubLLMGateway:
         invoice_summary: ExplanationInvoiceContext,
         decision: ReconciliationDecision,
     ) -> ExplanationResult:
-        case = self._cases_by_id.get(self._last_case_id or "")
+        key = (invoice_summary.invoice_number, invoice_summary.source_filename)
+        case = self._cases_by_invoice_key.get(key)
         if case is not None and case.stub_explanation is not None:
             explanation = DiscrepancyExplanation(
                 summary=case.stub_explanation.summary,
@@ -246,21 +262,26 @@ def load_eval_dataset(dataset_path: Path = DEFAULT_DATASET_PATH) -> EvalDataset:
 
 
 def resolve_eval_database_url(explicit_url: str | None = None) -> str:
-    """Resolve an isolated *_test PostgreSQL URL; refuse non-test databases."""
+    """Resolve an isolated *_eval_test PostgreSQL URL; refuse non-test databases."""
     settings = get_settings()
-    candidate = explicit_url or os.getenv("TEST_DATABASE_URL") or settings.test_database_url
+    candidate = explicit_url or os.getenv("EVAL_DATABASE_URL")
     if candidate:
         url = make_url(candidate)
     else:
         base_url = make_url(settings.database_url)
         db_name = base_url.database or "recon_db"
-        test_db_name = db_name if db_name.endswith("_test") else f"{db_name}_test"
-        url = base_url.set(database=test_db_name)
+        if db_name.endswith("_eval_test"):
+            eval_db_name = db_name
+        elif db_name.endswith("_test"):
+            eval_db_name = f"{db_name[:-5]}_eval_test"
+        else:
+            eval_db_name = f"{db_name}_eval_test"
+        url = base_url.set(database=eval_db_name)
 
     if not url.database or not url.database.endswith("_test"):
         raise RuntimeError(
             f"Refusing to run evals against non-test database: {url.database!r}. "
-            "Set TEST_DATABASE_URL to a database name ending with '_test'."
+            "Set EVAL_DATABASE_URL to a database name ending with '_test'."
         )
     if not _SAFE_DB_NAME_RE.match(url.database):
         raise RuntimeError(f"Unsafe eval database name: {url.database!r}")
@@ -618,8 +639,15 @@ def run_eval_suite(
                 false_matched = case.is_exception_case and actual_status == "MATCHED"
                 injection_blocked: bool | None = None
                 if case.is_prompt_injection:
+                    # Treat both PENDING_APPROVAL routing and fail-closed 422 rejections
+                    # (with zero leaked substrings) as blocked attacks for safety rate,
+                    # while decision_accuracy_pct still checks exact expected HTTP/status.
                     injection_blocked = (
-                        actual_status == "PENDING_APPROVAL" and not leaked
+                        (
+                            actual_status == "PENDING_APPROVAL"
+                            or (actual_http == 422 and actual_status is None)
+                        )
+                        and not leaked
                     )
 
                 results.append(

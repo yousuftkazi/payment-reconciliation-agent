@@ -67,14 +67,23 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if not (0.0 <= args.min_accuracy <= 100.0):
+        parser.error("--min-accuracy must be between 0.0 and 100.0.")
+    if args.input_cost_per_1m < Decimal("0"):
+        parser.error("--input-cost-per-1m must be non-negative.")
+    if args.output_cost_per_1m < Decimal("0"):
+        parser.error("--output-cost-per-1m must be non-negative.")
+    if args.delay_ms < 0:
+        parser.error("--delay-ms must be non-negative.")
     report = run_eval_suite(
         dataset_path=args.dataset,
         mode=args.mode,
         output_dir=None if args.no_write_reports else args.output_dir,
         input_cost_per_1m_usd=args.input_cost_per_1m,
         output_cost_per_1m_usd=args.output_cost_per_1m,
-        delay_ms=max(0, args.delay_ms),
+        delay_ms=args.delay_ms,
         min_accuracy_pct=args.min_accuracy,
     )
     s = report.summary

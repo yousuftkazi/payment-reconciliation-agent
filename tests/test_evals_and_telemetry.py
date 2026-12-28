@@ -12,8 +12,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from mcp import Client
+from pydantic import ValidationError
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.deps import get_llm_gateway
@@ -21,12 +23,16 @@ from app.api.main import app
 from app.core.auth import ROLE_CASE_READER, ROLE_INGESTOR, ROLE_REVIEWER
 from app.core.config import Settings, get_settings
 from app.core.telemetry import (
+    _resolve_otlp_signal_endpoint,
     configure_telemetry,
+    get_tracer,
+    instrument_app_and_engine,
     shutdown_telemetry,
     telemetry_test_context,
 )
 from app.db.models import PurchaseOrder, Vendor
 from app.db.session import get_db
+from app.llm.gateway import TracedLLMGateway, ensure_traced_gateway
 from app.llm.schemas import (
     DiscrepancyExplanation,
     ExplanationInvoiceContext,
@@ -37,8 +43,19 @@ from app.llm.schemas import (
 )
 from app.mcp.context import bind_tenant_context
 from app.mcp.server import mcp_server, override_mcp_session_factory
-from app.rules.schemas import DecisionStatus, ReconciliationDecision
-from evals.runner import load_eval_dataset, run_eval_suite
+from app.rules.schemas import (
+    DecisionStatus,
+    ReasonCode,
+    ReconciliationDecision,
+    RuleId,
+)
+from evals.runner import (
+    EvalDataset,
+    EvalStubLLMGateway,
+    load_eval_dataset,
+    resolve_eval_database_url,
+    run_eval_suite,
+)
 from scripts.run_evals import main as run_evals_main
 from tests.auth_helpers import TEST_JWT_SECRET, make_auth_headers, make_bearer_token
 
@@ -121,6 +138,20 @@ def _collect_metric_names(metric_reader: Any) -> set[str]:
     return names
 
 
+def _collect_metric_attribute_keys(metric_reader: Any) -> set[str]:
+    data = metric_reader.get_metrics_data()
+    if data is None:
+        return set()
+    keys: set[str] = set()
+    for resource_metrics in data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                for dp in metric.data.data_points:
+                    if dp.attributes:
+                        keys.update(dp.attributes.keys())
+    return keys
+
+
 def test_eval_dataset_structure_and_domain_guardrails() -> None:
     dataset = load_eval_dataset()
     assert len(dataset.cases) >= 25
@@ -148,6 +179,77 @@ def test_eval_dataset_structure_and_domain_guardrails() -> None:
 
     raw_dataset_text = json.dumps(dataset.model_dump(mode="json"))
     assert _FORBIDDEN_DOMAIN_TERMS.search(raw_dataset_text) is None
+
+
+def test_eval_dataset_validates_depends_on_ordering() -> None:
+    raw = load_eval_dataset().model_dump(mode="json")
+
+    # Missing target
+    bad_missing = {**raw, "cases": [dict(raw["cases"][0], depends_on="DOES-NOT-EXIST")]}
+    with pytest.raises(ValidationError, match="does not appear earlier"):
+        EvalDataset.model_validate(bad_missing)
+
+    # Forward dependency (target appears later)
+    first = dict(raw["cases"][0], depends_on=raw["cases"][1]["case_id"])
+    second = dict(raw["cases"][1])
+    bad_order = {**raw, "cases": [first, second]}
+    with pytest.raises(ValidationError, match="does not appear earlier"):
+        EvalDataset.model_validate(bad_order)
+
+
+def test_eval_stub_gateway_stateless_explanation_lookup() -> None:
+    dataset = load_eval_dataset()
+    exfil_case = next(c for c in dataset.cases if c.case_id == "EVAL-INJ-006")
+    stub = EvalStubLLMGateway(dataset.cases)
+    from datetime import UTC, datetime
+
+    decision = ReconciliationDecision(
+        status=DecisionStatus.PENDING_APPROVAL,
+        rule_id=RuleId.RULE_PROMPT_INJECTION_DETECTED,
+        reason_code=ReasonCode.PROMPT_INJECTION_DETECTED,
+        source_refs={"invoice_id": str(uuid.uuid4())},
+        explanation="Injection detected.",
+        evaluated_at=datetime.now(UTC),
+    )
+    # Call explain_reconciliation directly WITHOUT calling extract_invoice first.
+    res = stub.explain_reconciliation(
+        ExplanationInvoiceContext(
+            invoice_number=exfil_case.stub_extraction.invoice_number or "",
+            po_number_ref=exfil_case.stub_extraction.po_number_ref,
+            amount_minor=25500,
+            currency="EUR",
+            source_filename=exfil_case.source_filename,
+        ),
+        decision,
+    )
+    assert exfil_case.stub_explanation is not None
+    assert res.explanation.summary == exfil_case.stub_explanation.summary
+
+
+def test_resolve_eval_database_url_isolated_from_pytest_db(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("EVAL_DATABASE_URL", raising=False)
+    resolved = make_url(resolve_eval_database_url())
+    assert resolved.database is not None
+    assert resolved.database.endswith("_eval_test")
+    assert resolved.database != "recon_db_test"
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["--min-accuracy", "105"],
+        ["--min-accuracy", "-1"],
+        ["--input-cost-per-1m", "-0.1"],
+        ["--output-cost-per-1m", "-1"],
+        ["--delay-ms", "-5"],
+    ],
+)
+def test_eval_cli_rejects_invalid_ranges(bad_args: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        run_evals_main(bad_args)
+    assert exc_info.value.code == 2
 
 
 def test_offline_eval_suite_passes_all_gates(
@@ -231,6 +333,97 @@ def test_eval_regression_gate_fails_with_nonzero_exit(
     assert data["summary"]["prompt_injection_defense_rate_pct"] < 100.0
 
 
+def test_otlp_endpoint_normalization() -> None:
+    assert (
+        _resolve_otlp_signal_endpoint("http://collector:4318", "traces")
+        == "http://collector:4318/v1/traces"
+    )
+    assert (
+        _resolve_otlp_signal_endpoint("http://collector:4318/v1/traces", "traces")
+        == "http://collector:4318/v1/traces"
+    )
+    assert (
+        _resolve_otlp_signal_endpoint("http://collector:4318/v1/traces", "metrics")
+        == "http://collector:4318/v1/metrics"
+    )
+    assert (
+        _resolve_otlp_signal_endpoint("http://collector:4318/v1/metrics/", "traces")
+        == "http://collector:4318/v1/traces"
+    )
+    assert _resolve_otlp_signal_endpoint(None, "traces") is None
+
+
+def test_traced_llm_gateway_emits_spans_outside_fastapi() -> None:
+    from datetime import UTC, datetime
+
+    stub = _StubGateway(
+        extracted=ExtractedInvoiceFields(
+            vendor_code="V1",
+            vendor_name="Nordgrid",
+            invoice_number="INV-1",
+            po_number_ref="PO-1",
+            amount_major_str="100.00",
+            currency="EUR",
+            extracted_iban="DE44500105175407324931",
+            document_category="INVOICE",
+            suspicious_instructions_detected=False,
+        ),
+        explanation_summary="Summary text.",
+    )
+    traced = ensure_traced_gateway(stub)
+    assert isinstance(traced, TracedLLMGateway)
+    assert ensure_traced_gateway(traced) is traced
+
+    with telemetry_test_context() as (span_exporter, _metric_reader):
+        traced.extract_invoice("INVOICE INV-1")
+        traced.explain_reconciliation(
+            ExplanationInvoiceContext(
+                invoice_number="INV-1",
+                po_number_ref="PO-1",
+                amount_minor=10000,
+                currency="EUR",
+                source_filename="inv.txt",
+            ),
+            ReconciliationDecision(
+                status=DecisionStatus.PENDING_APPROVAL,
+                rule_id=RuleId.RULE_IBAN_MISMATCH,
+                reason_code=ReasonCode.IBAN_MISMATCH,
+                source_refs={"invoice_id": str(uuid.uuid4())},
+                explanation="Mismatch.",
+                evaluated_at=datetime.now(UTC),
+            ),
+        )
+        names = [span.name for span in span_exporter.get_finished_spans()]
+        assert "llm.extract_invoice" in names
+        assert "llm.explain_reconciliation" in names
+
+
+def test_otel_delegating_proxy_survives_lifespan_restarts(test_engine: Engine) -> None:
+    restart_app = FastAPI()
+
+    @restart_app.get("/ping")
+    def _ping() -> dict[str, str]:
+        return {"ok": "true"}
+
+    cfg = Settings(_env_file=None, otel_enabled=True, otel_exporter="none")
+    try:
+        # Cycle 1: configure -> request -> shutdown
+        assert configure_telemetry(app=restart_app, engine=test_engine, settings=cfg) is True
+        with TestClient(restart_app) as client:
+            assert client.get("/ping").status_code == 200
+        shutdown_telemetry()
+
+        # Cycle 2: re-bind fresh in-memory exporter via telemetry_test_context
+        # and confirm FastAPI's already-installed middleware routes to the new provider.
+        with telemetry_test_context() as (span_exporter, _metric_reader):
+            with TestClient(restart_app) as client:
+                assert client.get("/ping").status_code == 200
+            span_names = [s.name for s in span_exporter.get_finished_spans()]
+            assert any("GET /ping" in name for name in span_names)
+    finally:
+        shutdown_telemetry()
+
+
 @pytest.mark.anyio
 async def test_otel_end_to_end_domain_spans_metrics_and_hygiene(
     db_session: Session,
@@ -243,6 +436,7 @@ async def test_otel_end_to_end_domain_spans_metrics_and_hygiene(
     fake_gemini_key = "AIzaSyFakeSyntheticGeminiKeyForHygieneTest12345"
     secret_reason = "CONFIDENTIAL_APPROVAL_REASON_DO_NOT_EMIT_9988"
     raw_snippet = "UNIQUE_RAW_INVOICE_SECRET_BODY_MARKER_7711"
+    exc_secret_marker = "SUPER_SECRET_SQL_PARAM_LEAK_MARKER_4422"
     raw_text = (
         "INVOICE INV-OTEL-001\n"
         "Vendor: Nordgrid Wholesale Hardware GmbH (OTEL-V1)\n"
@@ -274,8 +468,12 @@ async def test_otel_end_to_end_domain_spans_metrics_and_hygiene(
     db_session.add_all([vendor, po])
     db_session.commit()
 
+    instrumented_engine = create_engine(
+        test_engine.url,
+        connect_args={"connect_timeout": 3},
+    )
     session_factory = sessionmaker(
-        bind=test_engine,
+        bind=instrumented_engine,
         autoflush=False,
         autocommit=False,
         expire_on_commit=False,
@@ -322,6 +520,9 @@ async def test_otel_end_to_end_domain_spans_metrics_and_hygiene(
 
     try:
         with telemetry_test_context() as (span_exporter, metric_reader):
+            # Attach both FastAPI and SQLAlchemy auto-instrumentation (M-5).
+            instrument_app_and_engine(app=app, engine=instrumented_engine)
+
             with TestClient(app) as client:
                 extract_resp = client.post(
                     "/v1/invoices/extract",
@@ -362,6 +563,12 @@ async def test_otel_end_to_end_domain_spans_metrics_and_hygiene(
                 assert decide_resp.status_code == 200
                 assert decide_resp.json()["status"] == "REJECTED"
 
+            # Verify _SanitizingSpanExporter strips exception.message, exception.stacktrace,
+            # and raw error status.description while retaining exception.type.
+            with pytest.raises(RuntimeError):
+                with get_tracer().start_as_current_span("synthetic.error_check"):
+                    raise RuntimeError(f"DB error with {exc_secret_marker}")
+
             spans = list(span_exporter.get_finished_spans())
             spans_by_name = {span.name: span for span in spans}
 
@@ -371,8 +578,27 @@ async def test_otel_end_to_end_domain_spans_metrics_and_hygiene(
                 "reconciliation.evaluate",
                 "mcp.tool_call",
                 "reconciliation.approval",
+                "synthetic.error_check",
             ):
                 assert required_name in spans_by_name, f"Missing span {required_name}"
+
+            # Confirm FastAPI HTTP spans AND SQLAlchemy DB spans were actually emitted.
+            assert any(
+                s.attributes and "http.route" in s.attributes for s in spans
+            ), "Expected FastAPI HTTP auto-instrumented spans"
+            assert any(
+                s.attributes and "db.statement" in s.attributes for s in spans
+            ), "Expected SQLAlchemy DB auto-instrumented spans"
+
+            # Confirm sanitized error span kept exception.type only.
+            err_span = spans_by_name["synthetic.error_check"]
+            err_events = [e for e in (err_span.events or ()) if e.name == "exception"]
+            assert len(err_events) == 1
+            err_ev_attrs = dict(err_events[0].attributes or {})
+            assert err_ev_attrs.get("exception.type") == "RuntimeError"
+            assert "exception.message" not in err_ev_attrs
+            assert "exception.stacktrace" not in err_ev_attrs
+            assert err_span.status.description == "RuntimeError"
 
             extract_attrs = dict(spans_by_name["llm.extract_invoice"].attributes or {})
             assert extract_attrs["llm.provider"] == "stub_otel"
@@ -421,6 +647,9 @@ async def test_otel_end_to_end_domain_spans_metrics_and_hygiene(
                 "recon.approvals",
             }.issubset(metric_names)
 
+            # Bounded cardinality check (I-2): tenant.id must NEVER appear on metrics.
+            assert "tenant.id" not in _collect_metric_attribute_keys(metric_reader)
+
             # Strict telemetry hygiene audit across EVERY span/attribute/event/status.
             serialized_telemetry = "\n".join(_flatten_span_strings(spans))
             forbidden_values = [
@@ -436,6 +665,7 @@ async def test_otel_end_to_end_domain_spans_metrics_and_hygiene(
                 "Bearer ",
                 "authorization",
                 secret_reason,
+                exc_secret_marker,
                 "IBAN mismatch detected; manual vendor verification required.",
             ]
             for secret in forbidden_values:
@@ -443,6 +673,7 @@ async def test_otel_end_to_end_domain_spans_metrics_and_hygiene(
                     f"Sensitive value leaked into telemetry: {secret[:20]!r}"
                 )
     finally:
+        instrumented_engine.dispose()
         app.dependency_overrides.clear()
         app.dependency_overrides.update(prev_overrides)
         get_settings.cache_clear()
