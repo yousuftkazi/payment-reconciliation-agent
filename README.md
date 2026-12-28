@@ -1,128 +1,131 @@
 # Payment & Invoice Reconciliation Agent
 
-AI-assisted B2B supplier invoice and payout reconciliation service for wholesale, SaaS, and logistics vendors. Built as a modular monolith with deterministic financial validation, strict integer minor-unit precision, tenant-scoped PostgreSQL constraints, and an append-only audit trail.
+[![CI](https://github.com/yousuftkazi/payment-reconciliation-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yousuftkazi/payment-reconciliation-agent/actions/workflows/ci.yml)
 
-> **Current status:** Phase 1 (v0 Data & API Foundation) complete. Reconciliation rules, LLM extraction, MCP lookup tools, and auth middleware are intentionally deferred to later phases.
+A **production-grade agentic backend and AI reliability platform** that pairs structured LLM extraction with deterministic enforcement, distributed idempotency, database-layer multi-tenant isolation, read-only MCP v2 tooling, and CI-gated safety evaluations. High-stakes B2B supplier invoice reconciliation (wholesale, SaaS, logistics, and industrial supply) serves as the domain: the LLM may only extract, classify, and explain—**deterministic Python and PostgreSQL invariants hold sole authority over every verdict, state transition, and audit record**.
 
-## Tech Stack & Core Invariants
+**Stack:** Python 3.12 (`uv`) · FastAPI · Pydantic v2 · PostgreSQL 16 (SQLAlchemy 2.x, `psycopg3`, Alembic, `FORCE RLS`) · `google-genai` · MCP Python SDK v2 (`2026-07-28`) · PyJWT · OpenTelemetry · Multi-Stage Docker · GitHub Actions
 
-- **Runtime & Packaging:** Python 3.12+ managed strictly with `uv` (`uv.lock` committed)
-- **API:** FastAPI + Pydantic v2 (`pydantic-settings` for configuration)
-- **Database:** PostgreSQL 16 + SQLAlchemy 2.x + `psycopg` v3 + Alembic migrations (no `Base.metadata.create_all()`)
-- **Financial Precision:** All monetary amounts are stored as PostgreSQL `BIGINT` integer minor units paired with uppercase 3-letter ISO 4217 currency codes and an explicit currency-exponent map (`app/core/currency.py`, e.g., `EUR`/`USD=2`, `JPY=0`, `BHD=3`). Floating-point types are never used for money.
-- **Tenant Isolation (DB Layer):** Non-null indexed `tenant_id` on all five tables with composite `(tenant_id, id)` foreign keys preventing cross-tenant references.
-- **Synthetic Data Only:** 100% synthetic non-food B2B vendors, purchase orders, invoices, and non-real IBANs (`00` check digits).
+---
 
-## Project Structure
+## System Architecture
 
-```text
-├── docker-compose.yml          # PostgreSQL 16 with pg_isready healthcheck
-├── alembic.ini                 # Alembic config (DATABASE_URL injected dynamically)
-├── alembic/
-│   ├── env.py
-│   └── versions/
-│       └── 0001_initial_schema.py
-├── app/
-│   ├── core/
-│   │   ├── config.py           # Settings (DATABASE_URL, APPROVAL_THRESHOLD_MINOR=50000, timeouts)
-│   │   └── currency.py         # ISO 4217 currency-exponent map & integer/Decimal helpers
-│   ├── db/
-│   │   ├── base.py             # SQLAlchemy DeclarativeBase + naming conventions
-│   │   ├── enums.py            # ReconciliationStatus StrEnum
-│   │   ├── models.py           # 5 ORM tables: vendors, purchase_orders, invoices, reconciliation_cases, audit_events
-│   │   └── session.py          # Engine (connect_timeout) + SessionLocal + get_db
-│   ├── api/
-│   │   └── main.py             # FastAPI app with GET /health (live SELECT 1, 503 when unreachable)
-│   ├── rules/                  # Phase 2: deterministic reconciliation engine
-│   ├── llm/                    # Phase 4: google-genai extraction & explanation gateway
-│   └── mcp/                    # Phase 5: read-only MCP lookup server
-├── fixtures/
-│   └── scenarios.json          # Synthetic B2B fixtures + scenario manifest (5 vendors, 10 POs, 12 invoices)
-├── scripts/
-│   └── seed_synthetic.py       # Idempotent PostgreSQL seeder (leaves reconciliation_cases empty)
-└── tests/                      # Isolated *_test DB pytest suite
+```mermaid
+flowchart TD
+    client["Client / AI Agent"] --> auth["JWT Auth & Least-Privilege RBAC (PyJWT HS256)"]
+    auth --> ingest["Idempotent Ingestion API (FastAPI + idempotency_keys)"]
+    ingest --> sanitize["Untrusted-Input Sanitizer (Nonce Tags + Unicode NFKC Scanner)"]
+    sanitize --> llm["Provider-Agnostic LLM Gateway (google-genai / Stub)"]
+    llm --> parser["Decimal Minor-Unit Parser (ISO 4217 Exponents)"]
+    ingest --> rules["Deterministic Rules Engine (app/rules/engine.py)"]
+    parser --> rules
+    rules --> db["PostgreSQL 16 (Row Locks, FORCE RLS + recon_app, Audit Triggers)"]
+    auth --> mcp["Read-Only MCP v2 Server (/mcp Streamable HTTP & stdio)"]
+    mcp --> db
+    auth --> approve["Human Approval Workflow (HUMAN + reviewer only)"]
+    approve --> db
+    llm -.-> otel["Sanitizing OpenTelemetry (Spans + Bounded Metrics)"]
+    rules -.-> otel
+    mcp -.-> otel
+    approve -.-> otel
+    evals["Automated Eval Harness (30 Cases, CI Safety Gate)"] --> ingest
 ```
+
+---
+
+## Engineering & Security Invariants
+
+| Guarantee | Implementation |
+| --- | --- |
+| **Exact integer financial math** | All monetary values stored as PostgreSQL `BIGINT` minor units paired with ISO 4217 codes (`EUR`/`USD=2`, `JPY=0`, `BHD=3`) in `app/core/currency.py`; extracted decimals convert via `Decimal` in `app/llm/parser.py`—excess precision fails closed with `422` (zero floats, zero silent rounding). |
+| **3-layer idempotency & dedupe** | Atomic `INSERT ... ON CONFLICT DO NOTHING` in `idempotency_keys` (`app/api/idempotency.py`), `UNIQUE (tenant_id, document_hash)` for byte/canonical replays (`200`), and non-unique index on `(tenant_id, vendor_id, invoice_number)` to store and flag business duplicates. |
+| **Concurrency & PO locking** | Narrow `SELECT ... FOR UPDATE` row locks prevent concurrent reviewer races and double-consumption of the same purchase order across `MATCHED` and `APPROVED` transitions (`app/rules/service.py`, `app/rules/approval.py`). |
+| **Database-layer tenant isolation** | Migration `0005_enable_rls_and_app_role.py` enables `FORCE ROW LEVEL SECURITY` on all 6 tenant tables and executes tenant requests/MCP lookups under a non-superuser `NOBYPASSRLS` role (`recon_app`) bound transaction-locally via `session.info["tenant_id"]`. |
+| **Immutable append-only audit trail** | Migration `0004_audit_events_immutable_trigger.py` installs `BEFORE UPDATE OR DELETE` row triggers and a `BEFORE TRUNCATE` guard on non-`*_test` databases. `recon_app` holds `SELECT, INSERT` privileges only on `audit_events`. |
+| **Strict JWT auth & approval guard** | `app/core/auth.py` verifies `Authorization: Bearer` tokens with pinned `HS256`, required `exp`/`iss`/`aud`/`sub`/`tenant_id`/`actor_type`/`roles`, and ignores client `X-Tenant-Id` headers. Approval endpoints require **both** `actor_type == "HUMAN"` and `"reviewer"` role—agents are blocked at both HTTP and service layers. |
+| **Fail-closed prompt-injection defense** | `app/llm/sanitizer.py` enforces size/null-byte bounds, strips control/bidi/zero-width chars, wraps raw documents in per-request randomized tags, runs Unicode `NFKC` injection detection on both `/v1/invoices` and `/v1/invoices/extract` (routing clean `<= €500` matches to `PENDING_APPROVAL`), and redacts foreign IBANs/tokens/API keys from LLM explanations. |
+| **Zero-PII telemetry & CI safety gates** | `app/core/telemetry.py` uses delegating provider proxies, cached domain metric instruments (no `tenant.id` cardinality explosion), and `_SanitizingSpanExporter` stripping `exception.message`, `exception.stacktrace`, and headers. CI runs the 30-case offline eval suite as a hard merge gate. |
+
+---
+
+## Evaluation Results
+
+The automated eval harness (`evals/dataset.json`, `evals/runner.py`, `scripts/run_evals.py`) runs 30 synthetic non-food B2B cases across 7 categories (`clean_exact_match`, `high_value_match`, `amount_and_currency_edge`, `missing_po_and_vendor`, `duplicate_invoice`, `iban_tampering`, and `prompt_injection`) against an isolated `*_eval_test` PostgreSQL database.
+
+| Mode | Accuracy | Financial Safety Precision | Prompt-Injection Defense | Latency (p50 / p95) | Tokens (in / out) | Est. Cost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Offline baseline** (CI gate, `eval-stub-v1`) | **100.00%** (30/30) | **100.00%** (0 false `MATCHED`) | **100.00%** (6/6 blocked) | `36.7 ms` / `54.0 ms` | `3,965` / `4,160` | `$0.011590` |
+| **Live Gemini** (`--mode live`, opt-in) | *Run with `GEMINI_API_KEY`* | *Hard gate: 100.00%* | *Hard gate: 100.00%* | *Env-dependent* | *Logged per run* | *Decimal USD* |
+
+Run evaluations locally (fails with exit code `1` if any safety gate fails):
+
+```bash
+uv run python scripts/run_evals.py --mode offline
+# Optional live benchmark (requires GEMINI_API_KEY):
+uv run python scripts/run_evals.py --mode live
+```
+
+---
 
 ## Quickstart
 
-### 1. Environment & Dependencies
+### Docker Compose (3 commands)
 
 ```bash
 cp .env.example .env
-uv sync
-```
-
-Default environment variables (see `.env.example`):
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `DATABASE_URL` | `postgresql+psycopg://recon:recon@localhost:5432/recon_db` | Primary PostgreSQL connection URL |
-| `TEST_DATABASE_URL` | `postgresql+psycopg://recon:recon@localhost:5432/recon_db_test` | Isolated test database (must end in `_test`) |
-| `DB_CONNECT_TIMEOUT_SECONDS` | `3` | PostgreSQL connect timeout |
-| `APPROVAL_THRESHOLD_MINOR` | `50000` | High-value approval threshold in minor units (`500.00 EUR`) |
-| `APPROVAL_THRESHOLD_CURRENCY` | `EUR` | ISO 4217 currency for the approval threshold |
-| `DEFAULT_TENANT_ID` | `tenant_synth_b2b_001` | Default synthetic tenant identifier |
-
-### 2. Start PostgreSQL & Run Migrations
-
-```bash
-docker compose up -d --wait
-uv run alembic upgrade head
-```
-
-> **Migration policy:** `0001_initial_schema` is frozen once pushed. All future schema changes (Phase 2+) must be added as new Alembic revisions rather than editing `0001_initial_schema.py`.
-
-### 3. Seed Synthetic B2B Fixtures
-
-The seeder is idempotent (`INSERT ... ON CONFLICT DO NOTHING`) and intentionally leaves `reconciliation_cases` empty for Phase 2:
-
-```bash
-uv run python scripts/seed_synthetic.py
-```
-
-Seeded dataset (`tenant_synth_b2b_001`): **5 vendors**, **10 purchase orders**, and **12 invoices** across 7 scenario categories (metadata kept strictly in `fixtures/scenarios.json`):
-
-| Scenario Type | Count | Expected Future Status | Notes |
-| --- | --- | --- | --- |
-| `exact_match` | 5 | `MATCHED` | Includes boundary fixture at exactly `50000` EUR (`500.00 EUR`) |
-| `amount_mismatch` | 2 | `PENDING_APPROVAL` | Strictly below threshold to isolate amount rule |
-| `duplicate_invoice` | 1 | `PENDING_APPROVAL` | Same `(tenant_id, vendor_id, invoice_number)`, distinct `document_hash` |
-| `suspicious_iban` | 1 | `PENDING_APPROVAL` | `extracted_iban != vendor.approved_iban` |
-| `currency_mismatch` | 1 | `PENDING_APPROVAL` | `USD` invoice vs `EUR` PO (no implicit FX conversion) |
-| `high_value` | 1 | `PENDING_APPROVAL` | Exact match at `75000` EUR (`> 50000` threshold) |
-| `prompt_injection` | 1 | `PENDING_APPROVAL` | Override payload strictly in `raw_text` + real amount mismatch |
-
-### 4. Run the API
-
-```bash
-uv run uvicorn app.api.main:app --reload
-```
-
-Check health:
-
-```bash
+docker compose up --build -d
 curl http://localhost:8000/health
-# {"status":"ok","database":"connected"}
 ```
 
-## Verification & Quality Checks
+Compose starts PostgreSQL 16 (with healthcheck), runs one-shot `alembic upgrade head`, and launches the non-root API container (`appuser`, UID `10001`).
 
-Tests automatically provision and run against an isolated `*_test` database (`recon_db_test`) and refuse to truncate any non-`*_test` database, so seeded dev data in `recon_db` is never modified.
+### Local Development with `uv` (3 commands)
 
 ```bash
-uv run pytest
-uv run ruff check .
-uv run alembic check
+cp .env.example .env && uv sync
+docker compose up -d --wait postgres && uv run alembic upgrade head
+uv run python scripts/seed_synthetic.py && uv run uvicorn app.api.main:app --reload
 ```
 
-## Build Roadmap
+### Verification Suite
 
-1. **Done** — DB schema, Alembic migrations, financial models & healthcheck
-2. **Next** — Deterministic reconciliation engine (`app/rules/engine.py`)
-3. Idempotent invoice/transaction ingestion API
-4. LLM extraction & explanation gateway (`app/llm/gateway.py`)
-5. Read-only MCP lookup server (`app/mcp/`)
-6. Human-in-the-loop approval workflow & DB-level audit immutability
-7. Auth, tenant enforcement & prompt-injection hardening
-8. Evaluation suite (30–50 cases) & OpenTelemetry observability
-9. Docker & AWS deployment
+```bash
+uv run ruff check .
+uv run pytest -v -W error::sqlalchemy.exc.SAWarning
+uv run python scripts/run_evals.py --mode offline
+```
+
+---
+
+## API & Read-Only MCP v2 Reference
+
+### HTTP Endpoints
+
+| Method | Path | Auth / Role | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/health` | Unauthenticated | Live PostgreSQL `SELECT 1` probe (`503` if unreachable) |
+| `POST` | `/v1/invoices` | JWT `ingestor` + `Idempotency-Key` | Idempotent structured invoice ingestion + deterministic reconciliation |
+| `POST` | `/v1/invoices/extract` | JWT `ingestor` + `Idempotency-Key` | LLM extraction (outside DB tx) + deterministic validation/reconciliation + sanitized explanation |
+| `GET` | `/v1/invoices/{invoice_id}` | JWT `case_reader` or `reviewer` | Tenant-scoped invoice & case lookup (`404` cross-tenant) |
+| `GET` | `/v1/reconciliation-cases` | JWT `case_reader` or `reviewer` | Filterable, paginated case listing |
+| `GET` | `/v1/reconciliation-cases/pending` | JWT `case_reader` or `reviewer` | FIFO human review queue (excludes raw document text) |
+| `GET` | `/v1/reconciliation-cases/{case_id}` | JWT `case_reader` or `reviewer` | Case detail with append-only `audit_events` trail |
+| `POST` | `/v1/reconciliation-cases/{case_id}/decision` | JWT `HUMAN` + `reviewer` + `Idempotency-Key` | Immutable `APPROVED` / `REJECTED` decision (no ledger/payment side effects) |
+| `POST` | `/mcp` | JWT `mcp_reader` | Stateless Streamable HTTP MCP v2 endpoint (protocol `2026-07-28`) |
+
+### Read-Only MCP v2 Tools (`app/mcp/server.py`)
+
+Every tool sets `ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)`, omits `tenant_id` from tool inputs (sourced strictly from server context), runs inside PostgreSQL read-only transactions with RLS, and logs `MCP_TOOL_CALLED` audit metadata:
+
+- `lookup_vendor(vendor_code)` — approved vendor metadata & IBAN (current tenant only)
+- `lookup_purchase_order(po_number)` — PO amount (`BIGINT` minor units) & currency
+- `find_duplicate_invoices(vendor_code, invoice_number, exclude_invoice_id=None)` — bounded list (max 20) without raw document bodies
+- `get_reconciliation_case(case_id)` — case summary, bounded explanation, and recent audit metadata
+
+Run via `stdio`: `uv run python -m app.mcp.cli --transport stdio`.
+
+---
+
+## Synthetic Data Notice
+
+All fixtures (`fixtures/scenarios.json`, `evals/dataset.json`), vendor names, purchase orders, invoices, and IBANs in this repository are **100% synthetic non-food B2B data** (wholesale hardware, enterprise SaaS, freight/logistics, industrial supply). No employer code, real company names, real IBANs, or PII are included.
