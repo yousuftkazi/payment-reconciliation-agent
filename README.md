@@ -73,11 +73,11 @@ uv run python scripts/run_evals.py --mode live
 
 ```bash
 cp .env.example .env
-docker compose up --build -d
+docker compose up --build -d --wait
 curl http://localhost:8000/health
 ```
 
-Compose starts PostgreSQL 16 (with healthcheck), runs one-shot `alembic upgrade head`, and launches the non-root API container (`appuser`, UID `10001`).
+Compose starts PostgreSQL 16 (with healthcheck), runs one-shot `alembic upgrade head`, and waits for the non-root API container (`appuser`, UID `10001`) to report healthy. Authenticated endpoints (`/v1/*`, `/mcp`) fail closed with `401` until `JWT_SECRET_KEY` is set in `.env` (generate with `openssl rand -hex 32`).
 
 ### Local Development with `uv` (3 commands)
 
@@ -122,7 +122,19 @@ Every tool sets `ToolAnnotations(read_only_hint=True, destructive_hint=False, id
 - `find_duplicate_invoices(vendor_code, invoice_number, exclude_invoice_id=None)` — bounded list (max 20) without raw document bodies
 - `get_reconciliation_case(case_id)` — case summary, bounded explanation, and recent audit metadata
 
-Run via `stdio`: `uv run python -m app.mcp.cli --transport stdio`.
+Run via `stdio`: `uv run python -m app.mcp.cli --transport stdio --tenant-id tenant_synth_b2b_001`.
+
+---
+
+## AWS Production Deployment
+
+Reference target architecture for deploying the container image on AWS (no live provisioning artifacts are committed in this repo):
+
+- **Container Registry (Amazon ECR):** Build the multi-stage `Dockerfile` (non-root `appuser`, UID `10001`, prod-only `.venv`) and push immutable SHA-tagged images to ECR.
+- **Database (Amazon RDS for PostgreSQL 16):** Enforce TLS (`sslmode=require`) on `DATABASE_URL`; keep Alembic migrations running under the schema-owner role while runtime traffic and MCP lookups drop privileges to `recon_app` (`FORCE ROW LEVEL SECURITY`, `NOBYPASSRLS`, append-only `audit_events`).
+- **Migrations (One-Shot ECS Fargate Task):** Run `alembic upgrade head` as a pre-deploy Fargate task before rolling the API service (the API never runs `create_all()` or auto-migrates at startup).
+- **API & MCP Service (ECS Fargate + ALB):** Run behind an Application Load Balancer with target group health check on `GET /health`, pin `MCP_ALLOWED_HOSTS` to the ALB/service hostnames, and keep `--timeout-graceful-shutdown 15` aligned with ECS `stopTimeout`.
+- **Secrets & Observability (AWS Secrets Manager + OTLP):** Inject `JWT_SECRET_KEY`, `GEMINI_API_KEY`, and `DATABASE_URL` strictly via Secrets Manager references (never baked into images or task env literals). Enable `OTEL_ENABLED=true`, `OTEL_EXPORTER=otlp`, and `OTEL_EXPORTER_OTLP_ENDPOINT` to ship sanitized spans and bounded-cardinality metrics to an OTel Collector / ADOT sidecar.
 
 ---
 

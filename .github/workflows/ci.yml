@@ -76,3 +76,8 @@ jobs:
 
       - name: Build Docker image
         run: docker build -t payment-reconciliation-agent:ci .
+
+      - name: Smoke-test production image
+        run: |
+          docker run --rm payment-reconciliation-agent:ci python -c "import os, app.api.main; assert os.getuid() == 10001"
+          docker run --rm --entrypoint sh payment-reconciliation-agent:ci -c "test ! -f /app/.env && test ! -d /app/tests && ! python -c 'import pytest' 2>/dev/null"
