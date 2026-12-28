@@ -15,5 +15,37 @@ services:
       timeout: 5s
       retries: 10
 
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://recon:recon@postgres:5432/recon_db
+
+  api:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://recon:recon@postgres:5432/recon_db
+      MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,[::1]:*,api:*"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      OTEL_ENABLED: "${OTEL_ENABLED:-false}"
+      OTEL_EXPORTER: "${OTEL_EXPORTER:-none}"
+      OTEL_SERVICE_NAME: "${OTEL_SERVICE_NAME:-payment-reconciliation-agent}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+
 volumes:
   postgres_data:
