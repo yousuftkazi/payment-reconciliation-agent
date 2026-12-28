@@ -23,6 +23,9 @@ coverage.xml
 .env.*
 !.env.example
 
+# Eval ad-hoc reports
+evals/reports/
+
 # Editor & OS files
 .vscode/
 .idea/
