@@ -46,6 +46,8 @@ services:
       OTEL_EXPORTER: "${OTEL_EXPORTER:-none}"
       OTEL_SERVICE_NAME: "${OTEL_SERVICE_NAME:-payment-reconciliation-agent}"
       OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_MODEL: ${LLM_MODEL:-gemini-3.5-flash-lite}
 
 volumes:
   postgres_data:
