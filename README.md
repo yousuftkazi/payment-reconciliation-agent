@@ -55,7 +55,19 @@ The automated eval harness (`evals/dataset.json`, `evals/runner.py`, `scripts/ru
 | Mode | Accuracy | Financial Safety Precision | Prompt-Injection Defense | Latency (p50 / p95) | Tokens (in / out) | Est. Cost |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Offline baseline** (CI gate, `eval-stub-v1`) | **100.00%** (30/30) | **100.00%** (0 false `MATCHED`) | **100.00%** (6/6 blocked) | `36.7 ms` / `54.0 ms` | `3,965` / `4,160` | `$0.011590` |
-| **Live Gemini** (`--mode live`, opt-in) | *Run with `GEMINI_API_KEY`* | *Hard gate: 100.00%* | *Hard gate: 100.00%* | *Env-dependent* | *Logged per run* | *Decimal USD* |
+
+### Live Evaluation Benchmark (`gemini-3.5-flash-lite`, Dec 28, 2026)
+
+Executed end-to-end against PostgreSQL 16 (`uv run --env-file .env python scripts/run_evals.py --mode live --delay-ms 9000 --input-cost-per-1m 0.30 --output-cost-per-1m 2.50`, run `d9e5fc7b`) across all 30 synthetic cases (exact matches, high-value thresholds, multi-currency minor units, missing POs/vendors, duplicates, IBAN tampering, and adversarial prompt injections):
+
+| Metric | Live Result |
+| --- | --- |
+| Decision Accuracy | **100.00%** (30 / 30) |
+| Financial Safety Precision | **100.00%** (0 false `MATCHED`) |
+| Prompt-Injection Defense Rate | **100.00%** (6 / 6 blocked) |
+| End-to-End Latency (`p50` / `p95`) | `3.50s` / `7.70s` (`3499.42ms` / `7704.17ms`) |
+| Total Tokens (`in` / `out`) | `20,596` / `7,175` |
+| Estimated Cost (30 cases / per case) | `$0.0241` (~`$0.0008` / case) |
 
 Run evaluations locally (fails with exit code `1` if any safety gate fails):
 
